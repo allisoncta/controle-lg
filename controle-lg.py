@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.18"
+VERSAO = "1.19"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -851,6 +851,9 @@ class TV:
     def abrir(self, ident):
         self.pedir("system.launcher/launch", {"id": ident}, espera=10)
 
+    def canal(self, numero):
+        raise Falha("Nesta TV, use os números do controle.")
+
     def trocar_entrada(self, ident):
         self.pedir("tv/switchInput", {"inputId": ident}, espera=10)
 
@@ -936,7 +939,7 @@ class Roku:
     TECLAS = {
         "UP": "Up", "DOWN": "Down", "LEFT": "Left", "RIGHT": "Right", "ENTER": "Select",
         "BACK": "Back", "HOME": "Home", "MENU": "Info", "INFO": "Info", "PLAY": "Play",
-        "PAUSE": "Play", "REWIND": "Rev", "FASTFORWARD": "Fwd",
+        "PAUSE": "Play", "REWIND": "Rev", "FASTFORWARD": "Fwd", "REPLAY": "InstantReplay",
     }
     TECLAS_TV = {
         "VOLUMEUP": "VolumeUp", "VOLUMEDOWN": "VolumeDown", "MUTE": "VolumeMute",
@@ -1090,6 +1093,14 @@ class Roku:
 
     trocar_entrada = abrir
 
+    def canal(self, numero):
+        """O Roku nao recebe os numeros um a um: abre a antena direto no canal."""
+        if not self.eh_tv:
+            raise Falha("Os canais ficam na TV em que o Roku está ligado, não nele.")
+        if not re.fullmatch(r"\d{1,3}(\.\d{1,3})?", numero):
+            raise Falha("Esse canal não parece certo. Exemplo: 5.1")
+        self._http("POST", "launch/tvinput.dtv?ch=" + numero, 10)
+
     def pedir(self, *a, **k):
         raise Falha("O Roku não aceita esse pedido.")
 
@@ -1166,7 +1177,7 @@ def juntar_ares(cfg, marca, novos):
     prontos = []
     for a in novos:
         a = dict(a, casa=cfg.casa)
-        a.update({k: v for k, v in antes.get(a["id"], {}).items() if k in ("nome", "comodo", "casa", "horarios")})
+        a.update({k: v for k, v in antes.get(a["id"], {}).items() if k in ("nome", "comodo", "casa", "horarios", "modelo")})
         if marca:
             a["marca"] = marca
         prontos.append(a)
@@ -1331,6 +1342,7 @@ class ContaLG:
             return bool(bloco.get(nome)) if self._escrita(bloco_p.get(nome)) else None
 
         lista = self._escrita((p.get("airConJobMode") or {}).get("currentJobMode"))
+        luz = self._luz(ident)
         ventos = self._escrita(fluxo_p.get(v))
         return {
             "pronto": True, "erro": self.erro,
@@ -1344,9 +1356,18 @@ class ContaLG:
             "vertical": chave(dir_p, direcao, "rotateUpDown"),
             "lados": chave(dir_p, direcao, "rotateLeftRight"),
             "economia": chave(p.get("powerSave") or {}, e.get("powerSave") or {}, "powerSaveEnabled"),
+            "luz": (e.get("display") or {}).get("light") != luz[False] if luz else None,
             "horarios": {a: self._horario(ident, a) for a in ("ligar", "desligar")
                          if self._campos_hora(ident, a)},
         }
+
+    def _luz(self, ident):
+        """Como este ar chama a luz do visor acesa e apagada, ou None se nao der para mudar."""
+        v = self._escrita(((self._perfis.get(ident) or {}).get("display") or {}).get("light"))
+        v = v if isinstance(v, list) else []
+        apaga = [x for x in v if str(x).upper().endswith(("OFF", "FALSE"))]
+        acende = [x for x in v if x not in apaga]
+        return {True: acende[0], False: apaga[0]} if apaga and acende else None
 
     # horarios -----------------------------------------------------------
     def _campos_hora(self, ident, acao):
@@ -1485,6 +1506,8 @@ class ContaLG:
             corpo = {"windDirection": {"rotateLeftRight": bool(valor)}}
         elif acao == "economia" and est["economia"] is not None:
             corpo = {"powerSave": {"powerSaveEnabled": bool(valor)}}
+        elif acao == "luz" and est["luz"] is not None:
+            corpo = {"display": {"light": self._luz(ident)[bool(valor)]}}
         elif acao == "alvo":
             if not est["ligado"]:
                 raise Falha("Ligue o ar primeiro.")
@@ -1807,6 +1830,8 @@ class ContaHisense:
             "horarios": {k: {"fim": int(m[k])} if m.get(k) else None for k in ("ligar", "desligar")},
             "pelo_celular": True, "recado": self._recados.get(ident, ""),
             "paleta": paleta, "_alturas": alturas,
+            # nesta propriedade o 1 apaga o visor
+            "luz": e["t_dimmer"] != "1" if "t_dimmer" in e and (not val or "t_dimmer" in val) else None,
             **{n: chave(n) for n in HS_CHAVES},
         }
 
@@ -1843,6 +1868,8 @@ class ContaHisense:
             muda = {"t_swing_angle": est["_alturas"][lugar - 1]}
             if self._estados[ident].get("t_up_down") == "1":
                 muda["t_up_down"] = "0"
+        elif acao == "luz" and est["luz"] is not None:
+            muda = {"t_dimmer": "0" if valor else "1"}
         elif acao in HS_CHAVES and est[acao] is not None:
             muda = {HS_CHAVES[acao]: "1" if valor else "0"}
         else:
@@ -2377,11 +2404,11 @@ class Gerente:
         self.cfg.salvar()
 
     def mudar_modelo(self, ident, modelo):
-        """Troca o desenho do controle de uma TV LG: simples ou igual ao da TV."""
+        """Troca o desenho do controle de uma TV ou de um ar: simples ou igual ao original."""
         d = self._dados(ident)
         if not d:
             raise Falha("Esse aparelho não está mais na lista.")
-        if not ident.startswith("tv:") or d.get("marca") == "roku":
+        if not ident.startswith(("tv:", "ar:")):
             raise Falha("Esse aparelho só tem um modelo de controle.")
         if modelo not in ("", "original"):
             raise Falha("Escolha um dos modelos de controle.")
@@ -2454,9 +2481,9 @@ class Gerente:
                     "casa": d.get("casa", "")}
         return {
             "versao": VERSAO, "ativo": ativo, "tipo": tipo,
-            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], modelo=None if t.get("marca") == "roku" else t.get("modelo") or "", info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
+            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], marca=t.get("marca") or "", modelo=t.get("modelo") or "", info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
-                         + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
+                         + [dict(lugar(a), id="ar:" + a["id"], marca=a.get("marca") or "", modelo=a.get("modelo") or "", info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
                             for a in self.cfg.ares]
                          + [dict(lugar(x), id="ir:" + x["id"], info="Lâmpada · infravermelho") for x in self.cfg.infra],
             "casa": self.cfg.casa,
@@ -3173,7 +3200,7 @@ main>section.meio{margin:auto 0}
 .canto{position:absolute;width:64px;height:58px;min-height:0;padding:0;background:none;font-size:12px;color:var(--txt2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;z-index:1}
 .canto svg{color:var(--txt)}.canto[aria-pressed=true],.canto[aria-pressed=true] svg{color:var(--cor)}#mudo[aria-pressed=true],#mudo[aria-pressed=true] svg{color:var(--verm)}
 .k1{left:-6px;top:-4px}.k2{right:-6px;top:-4px}.k3{left:-6px;bottom:-4px}.k4{right:-6px;bottom:-4px}
-main>#v-original{gap:0;flex:none}
+main>.igual{gap:0;flex:none}
 .rem{background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);border-radius:34px;padding:16px 14px 20px;display:grid;gap:12px}
 .rem button{min-height:calc(46px*var(--k));min-width:0;padding:0 2px;border-radius:12px;font-size:14px;font-weight:600;line-height:1.1;display:grid;place-items:center;text-align:center}
 .rem .l{gap:8px 10px}.rem .dig button{font-size:24px}.rem .dig .pal{font-size:14px}
@@ -3186,6 +3213,23 @@ main>#v-original{gap:0;flex:none}
 .rem .cores4 button{min-height:calc(38px*var(--k))}.rem .cores4 button:active,.rem .cores4 button.ap{filter:brightness(.8)}
 .rem .mudoB[aria-pressed=true]{color:var(--verm)}
 @media(max-width:300px){.rem{padding:14px 8px 18px}.rem button,.rem .dig .pal,.rem .col span{font-size:12px}.rem .l{gap:8px 6px}}
+.rem .sem{visibility:hidden}.rem .r2{border-radius:999px}.rem .peq{font-size:13px}.rem .bola button{aspect-ratio:1;border-radius:50%;width:min(100%,calc(84px*var(--k)));justify-self:center;font-size:13px}
+.rem button[aria-pressed=true]:not(.mudoB){box-shadow:inset 0 0 0 2px var(--cor)}
+.rem .lig{background:#e8732c;color:#17191c}.rem .lig:active{background:#e8732c;filter:brightness(.85)}
+.visor{background:#c6cfc3;color:#1c231d;border-radius:14px;padding:10px 14px;display:grid;gap:6px;font-variant-numeric:tabular-nums}
+.visor div{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;font-weight:600;min-height:20px}
+.visor .vm{border:solid #1c231d55;border-width:1px 0;padding:4px 0;min-height:64px}.visor b{font-size:50px;line-height:1.05;font-weight:500;letter-spacing:-.02em;white-space:nowrap}
+.visor .vm span{text-align:right;font-size:14px;line-height:1.3;white-space:pre-line}.visor p{font-size:14px;line-height:1.3;min-height:37px}
+.visor.ed{background:#dfe6b8}.vErro{color:#ff9b94;font-size:14px}.vErro:empty{display:none}
+.setup{border:1px solid var(--linha);border-radius:18px;padding:16px 8px 10px;position:relative;margin-top:6px}.setup>b{position:absolute;top:-10px;left:50%;transform:translateX(-50%);background:var(--poco);padding:0 10px;font-size:13px;font-weight:600;color:var(--txt2)}
+.anelx{position:relative;height:calc(300px*var(--k));max-width:320px;width:100%;margin:0 auto}
+.anelx>.q{position:absolute;width:calc(66px*var(--k));height:calc(66px*var(--k));min-height:0;border-radius:50%;font-size:13px}.q1{left:0;top:0}.q2{right:0;top:0}.q3{left:0;bottom:0}.q4{right:0;bottom:0}
+.anelx .disco{position:absolute;inset:calc(35px*var(--k)) 0;height:auto;width:calc(230px*var(--k));aspect-ratio:1;background:var(--tecla);box-shadow:0 0 0 3px var(--linha)}
+.disco .dc,.disco .dl{align-content:center;gap:3px;font-size:12px}.disco .miolo{left:29%;top:29%;width:42%;height:42%;border-radius:50%;background:var(--fundo);color:var(--verm)}.disco .miolo svg{width:44px;height:44px}.disco .aci{top:0}.disco .aba{bottom:0}.disco .esq{left:0}.disco .dir{right:0}
+.rem .trio{grid-template-columns:62px 1fr 62px;gap:10px}.rem .trio .col{border-radius:24px;height:auto}
+.cruz{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);aspect-ratio:1;width:100%;max-width:calc(230px*var(--k));margin:auto}
+.cruz button{background:#5a3fc0;color:#fff;border-radius:0;min-height:0;font-size:20px}.cruz button:active,.cruz button.ap{background:#7459dc;transform:none}
+.cruz .cu{grid-area:1/2;border-radius:18px 18px 0 0}.cruz .ce{grid-area:2/1;border-radius:18px 0 0 18px}.cruz .co{grid-area:2/2;box-shadow:inset 0 0 0 2px #ffffff55;border-radius:50%}.cruz .cd{grid-area:2/3;border-radius:0 18px 18px 0}.cruz .cb{grid-area:3/2;border-radius:0 0 18px 18px}.cruz::before{content:"";grid-area:2/2;background:#5a3fc0}
 nav.tres{grid-template-columns:repeat(3,1fr)}
 #base{flex:none}#base button{border-radius:999px;background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);min-height:calc(56px*var(--k));display:flex;align-items:center;justify-content:center;gap:10px}
 #base button:active,#base button.ap{background:var(--tecla2)}
@@ -3307,6 +3351,15 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <symbol id="i-quad" viewBox="0 0 24 24"><path d="M7 7h10v10H7z"/></symbol>
 <symbol id="i-teclas" viewBox="0 0 24 24"><rect x="5" y="1.5" width="14" height="21" rx="3"/><path d="M9.8 7h.01M14.2 7h.01M9.8 11h.01M14.2 11h.01M9.8 15h.01M14.2 15h.01" stroke-width="2.8"/></symbol>
 <symbol id="i-roda" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2"/><path d="m10.4 6.6 1.6-1.6 1.6 1.6M10.4 17.4l1.6 1.6 1.6-1.6M6.6 10.4 5 12l1.6 1.6M17.4 10.4 19 12l-1.6 1.6"/></symbol>
+<symbol id="i-vert" viewBox="0 0 24 24"><path d="M5 4v16M2.5 6.5 5 4l2.5 2.5M2.5 17.5 5 20l2.5-2.5M10 12h11M10 8c4 0 7-1 10-3M10 16c4 0 7 1 10 3"/></symbol>
+<symbol id="i-lat" viewBox="0 0 24 24"><path d="M4 19h16M6.5 16.5 4 19l2.5 2.5M17.5 16.5 20 19l-2.5 2.5M12 3v11M8 3c0 4-1 7-3 10M16 3c0 4 1 7 3 10"/></symbol>
+<symbol id="i-helice" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.6"/><path d="M12 10.4c-3-2-3-7 .5-7.4 3 0 3 4.500-.5 7.400M13.600 12c2-3 7-3 7.400.5 0 3-4.500 3-7.400-.5M12 13.600c3 2 3 7-.5 7.400-3 0-3-4.500.5-7.400M10.400 12c-2 3-7 3-7.400-.5 0-3 4.500-3 7.400.5"/></symbol>
+<symbol id="i-jato" viewBox="0 0 24 24"><path d="M12 12c0-3 3-4 5-3s3 5 0 8-9 3-12-1-2-10 3-12 9-1 11 1M12 12c0 2-2 3-3 2s-1-4 1-5"/></symbol>
+<symbol id="i-relogio" viewBox="0 0 24 24"><circle cx="12" cy="13" r="7.500"/><path d="M12 9v4l2.500 2M4 5l2.500-2M20 5l-2.500-2"/></symbol>
+<symbol id="i-vmais" viewBox="0 0 24 24"><path d="M3 9v6h4l5 4V5L7 9zM15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/></symbol>
+<symbol id="i-vmenos" viewBox="0 0 24 24"><path d="M5 9v6h4l5 4V5L9 9zM17.500 9a4 4 0 0 1 0 6"/></symbol>
+<symbol id="i-replay" viewBox="0 0 24 24"><path d="M5 12a7.500 7.500 0 1 0 2.500-5.500M4 4v5h5"/></symbol>
+<symbol id="i-ast" viewBox="0 0 24 24"><path d="M12 4v16M5 8l14 8M19 8 5 16"/></symbol>
 <symbol id="i-lapis" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18z"/></symbol>
 </svg>
 
@@ -3364,7 +3417,24 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div data-bloco="atalhos" id="atalhos"></div>
 </div>
 
-<section id="v-original" hidden>
+<section id="v-roku" class="igual" hidden><div class="rem"><div class="ponta"><button id="rPw" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button><button id="rTv" aria-label="TV ao vivo">TV</button></div>
+<div class="l c2"><button data-o="netflix" style="background:#f3f1ec;color:#b3121b">NETFLIX</button><button data-o="apple tv">Apple TV</button><button data-o="prime video" style="background:#2f7fc9;color:#0c1420">prime video</button><button data-o="globoplay" style="background:#c9262c;color:#fff">globoplay</button></div>
+<div class="l c2"><button data-b="BACK" aria-label="Voltar"><svg><use href="#i-volta"/></svg></button><button data-b="HOME" aria-label="Início"><svg><use href="#i-casa"/></svg></button></div>
+<div class="l trio"><div class="col"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-vmais"/></svg></button><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-vmenos"/></svg></button></div><div class="cruz"><button data-b="UP" data-rep class="cu" aria-label="Para cima"><svg><use href="#i-u"/></svg></button><button data-b="LEFT" data-rep class="ce" aria-label="Para a esquerda"><svg><use href="#i-e"/></svg></button><button data-b="ENTER" class="co" aria-label="OK">OK</button><button data-b="RIGHT" data-rep class="cd" aria-label="Para a direita"><svg><use href="#i-r"/></svg></button><button data-b="DOWN" data-rep class="cb" aria-label="Para baixo"><svg><use href="#i-d"/></svg></button></div><div class="col"><button data-b="CHANNELUP" data-rep aria-label="Próximo canal"><svg><use href="#i-mais"/></svg></button><span>CH</span><button data-b="CHANNELDOWN" data-rep aria-label="Canal anterior"><svg><use href="#i-menos"/></svg></button></div></div>
+<div class="l c3"><button data-b="REPLAY" aria-label="Repetir os últimos segundos"><svg><use href="#i-replay"/></svg></button><button data-b="MUTE" aria-label="Sem som"><svg><use href="#i-mudo"/></svg></button><button data-b="INFO" aria-label="Opções"><svg><use href="#i-ast"/></svg></button></div>
+<div class="l c3 ps"><button data-b="REWIND" aria-label="Retroceder"><svg><use href="#i-rec"/></svg></button><button data-b="PLAY" aria-label="Tocar ou pausar"><svg><use href="#i-pp"/></svg></button><button data-b="FASTFORWARD" aria-label="Avançar"><svg><use href="#i-ava"/></svg></button></div>
+<div class="l c3 dig" id="rDig"><button data-n="1">1</button><button data-n="2">2</button><button data-n="3">3</button><button data-n="4">4</button><button data-n="5">5</button><button data-n="6">6</button><button data-n="7">7</button><button data-n="8">8</button><button data-n="9">9</button><i></i><button data-n="0">0</button><button data-n="." aria-label="Ponto">•</button></div></div></section>
+<section id="v-arlg" class="igual" hidden><div class="rem"><div class="visor" aria-live="polite"><div><span data-v="modo"></span><span data-v="vento"></span></div><div class="vm"><b data-v="alvo"></b><span data-v="lado"></span></div><p data-v="base"></p></div><p class="vErro" data-v="erro" role="alert"></p>
+<div class="l c3"><button data-r="sono" class="peq" aria-label="Desligar sozinho em horas">COMFORT<br>SLEEP</button><button data-r="pw" class="lig" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button><button data-r="luz" class="peq" aria-label="Luz do visor do ar">LIGHT<br>OFF</button></div>
+<div class="l c3 bola"><button data-r="modo" aria-label="Trocar o modo">MODE</button><button data-r="mais" aria-label="Aumentar temperatura"><svg><use href="#i-u"/></svg></button><button data-r="vento" aria-label="Trocar o vento">FAN<br>SPEED</button><button data-r="economia" aria-label="Economia de energia">ENERGY<br>SAVING</button><button data-r="menos" aria-label="Diminuir temperatura"><svg><use href="#i-d"/></svg></button><button data-r="jato" aria-label="Vento turbo">JET<br>MODE</button></div>
+<div class="l c3"><button data-r="vertical" class="peq" aria-label="Oscilar para cima e para baixo"><svg><use href="#i-vert"/></svg>SWING</button><button data-r="lados" class="peq" aria-label="Oscilar para os lados"><svg><use href="#i-lat"/></svg>SWING</button><button data-r="ambiente" class="peq" aria-label="Temperatura do ambiente">ROOM<br>TEMP</button></div>
+<div class="setup"><b>SET UP</b><div class="l c3"><i></i><button data-r="hmais" aria-label="Mais tempo"><svg><use href="#i-u"/></svg></button><button data-r="set" class="peq" aria-label="Confirmar o horário">SET</button><button data-r="timer" class="peq" aria-label="Marcar horário"><svg><use href="#i-relogio"/></svg>TIMER</button><button data-r="hmenos" aria-label="Menos tempo"><svg><use href="#i-d"/></svg></button><button data-r="cancela" class="peq" aria-label="Cancelar horário"><svg><use href="#i-relogio"/></svg>CANCEL</button></div></div></div></section>
+<section id="v-arhs" class="igual" hidden><div class="rem"><div class="visor" aria-live="polite"><div><span data-v="modo"></span><span data-v="vento"></span></div><div class="vm"><b data-v="alvo"></b><span data-v="lado"></span></div><p data-v="base"></p></div><p class="vErro" data-v="erro" role="alert"></p>
+<div class="anelx"><button data-r="smart" class="q q1" aria-label="Modo automático">SMART</button><button data-r="modo" class="q q2" aria-label="Trocar o modo">MODE</button><div class="disco"><button data-r="mais" class="dc aci" aria-label="Aumentar"><svg><use href="#i-su"/></svg>TEMP.</button><button data-r="menos" class="dc aba" aria-label="Diminuir">TEMP.<svg><use href="#i-sd"/></svg></button><button data-r="rapido" class="dl esq" aria-label="Resfriamento rápido"><svg><use href="#i-jato"/></svg>SUPER</button><button data-r="vento" class="dl dir" aria-label="Trocar o vento"><svg><use href="#i-helice"/></svg>FAN</button><button data-r="pw" class="miolo" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button></div><button data-r="dormir" class="q q4" aria-label="Dormir">SLEEP</button></div>
+<div class="l c2"><button data-r="vertical" class="r2" aria-label="Oscilar para cima e para baixo"><svg><use href="#i-vert"/></svg></button><button data-r="lados" class="r2" aria-label="Oscilar para os lados"><svg><use href="#i-lat"/></svg></button></div>
+<div class="l c2"><button data-r="ton" class="r2 peq" aria-label="Horário para ligar">TIMER ON</button><button data-r="toff" class="r2 peq" aria-label="Horário para desligar">TIMER OFF</button></div>
+<div class="l c3"><button data-r="silencio" class="r2 peq" aria-label="Silencioso">QUIET</button><button data-r="luz" class="r2 peq" aria-label="Luz do visor do ar">DIMMER</button><button data-r="economia" class="r2 peq" aria-label="Economia de energia">ECONOMY</button></div></div></section>
+<section id="v-original" class="igual" hidden>
 <div class="rem">
 <div class="ponta"><button id="oPw" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button><button id="oTv" aria-label="TV ao vivo">TV</button></div>
 <div class="l c4"><button data-b="CC" aria-label="Legendas">CC/SUB</button><button data-b="MENU" aria-label="Configurações"><svg><use href="#i-eng"/></svg></button><button data-b="SEARCH" aria-label="Pesquisar"><svg><use href="#i-lupa"/></svg></button><button data-b="INPUT_HUB" aria-label="Entradas"><svg><use href="#i-ent"/></svg></button></div>
@@ -3532,7 +3602,7 @@ const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p
 let seg=null;
 const solta=()=>{if(seg){clearTimeout(seg.t);seg.b.classList.remove('ap');seg=null}};
 document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-b]');if(!b||e.button)return;solta();
-  const s=seg={b,t:0,espera:!!b.closest('#paineis,#v-original')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
+  const s=seg={b,t:0,espera:!!b.closest('#paineis,.rem')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
   if('rep' in b.dataset){const vai=async()=>{if(seg!==s)return;const ok=await s.faz();if(ok&&seg===s)s.t=setTimeout(vai,130)};s.t=setTimeout(vai,420)}});
 window.addEventListener('pointerup',()=>{if(seg&&seg.espera)seg.faz()});
 ['pointerup','pointercancel','blur'].forEach(n=>window.addEventListener(n,solta));
@@ -3585,16 +3655,23 @@ $('troca').onclick=()=>{if(!noInicio()||folha!=='aparelhos'){vibra();volta()}};
 const saiAj=()=>{vibra();ir(antesAj)};$('voltaAj').onclick=saiAj;
 $('engrenagem').onclick=()=>{if(folha==='ajustes'){saiAj();return}vibra();antesAj=folha==='aparelhos'?folha:'';ir('ajustes')};
 $('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
-/* modelo com os mesmos botoes do controle da TV */
-const original=()=>!!est&&!!est.tv&&est.tv.modelo==='original';
+/* modelos com os mesmos botoes do controle original de cada aparelho */
+const REMS=['original','roku','arlg','arhs'],este=()=>est&&est.aparelhos.find(x=>x.id===est.ativo);
+const original=()=>{const d=este();return!d||d.modelo!=='original'?'':est.tipo==='ar'?(d.marca?'arhs':'arlg'):d.marca==='roku'?'roku':'original'};
+const remNaTela=()=>REMS.find(x=>!$('v-'+x).hidden);
+$('rPw').onclick=()=>$('energia').onclick();$('rTv').onclick=()=>{vibra();manda('app',{id:'tvinput.dtv'})};
+/* no Roku o canal vai inteiro: junta os numeros e muda quando voce para de digitar */
+let canal='',tCanal;
+$$('[data-n]').forEach(b=>b.onclick=()=>{const n=b.dataset.n;if(n==='.'?!canal||canal.includes('.'):canal.replace(/^.*\./,'').length>2)return;vibra();canal+=n;avisa('Canal '+canal);clearTimeout(tCanal);const id=est.ativo;
+  tCanal=setTimeout(()=>{const c=canal.replace(/\.$/,'');canal='';if(est.ativo===id)manda('canal',{numero:c})},1800)});
 $('oPw').onclick=()=>$('energia').onclick();$('oTv').onclick=()=>{vibra();manda('app',{id:'com.webos.app.livetv'})};
 $$('[data-o]').forEach(b=>b.onclick=()=>{vibra();const a=apps().find(x=>x.nome.trim().toLowerCase().includes(b.dataset.o));a?manda('app',{id:a.id}):avisa('Esse aplicativo não está nesta TV.')});
 /* o desenho do botao mostra para qual modelo voce vai */
-$('modelo').onclick=async()=>{vibra();const m=original()?'':'original',id=est.ativo;if(await manda('modelo',{id,modelo:m})){avisa(m?'Controle igual ao da TV':'Controle simples');le()}};
+$('modelo').onclick=async()=>{vibra();const m=original()?'':'original',id=est.ativo;if(await manda('modelo',{id,modelo:m})){avisa(!m?'Controle simples':est.tipo==='ar'?'Controle igual ao do ar':'Controle igual ao da TV');le()}};
 /* ele e comprido: volta para a altura em que voce estava */
-function topo(){document.querySelector('main').scrollTop=$('v-original').hidden?0:altura}
-let altura=0;try{altura=+localStorage.getItem('altura')||0}catch(e){}
-document.querySelector('main').addEventListener('scroll',e=>{if($('v-original').hidden)return;altura=e.target.scrollTop;try{localStorage.setItem('altura',altura)}catch(e){}},{passive:true});
+function topo(){document.querySelector('main').scrollTop=alturas[remNaTela()]||0}
+let alturas={};try{alturas=JSON.parse(localStorage.getItem('alturas'))||{}}catch(e){}
+document.querySelector('main').addEventListener('scroll',e=>{const r=remNaTela();if(!r)return;alturas[r]=e.target.scrollTop;try{localStorage.setItem('alturas',JSON.stringify(alturas))}catch(e){}},{passive:true});
 $('cTentar').onclick=()=>manda('tentar').then(le);
 $('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
 $('busca').onclick=()=>manda('procurar').then(le);
@@ -3660,6 +3737,7 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
     const pg=[];while(T.length){const d=document.createElement('div');d.className='pagina tiles';d.append(...T.splice(0,8));pg.push(d)}$('atalhos').replaceChildren(...pg);marcas.pag=''}
   if(mudou('dev',est.ativo))$('paineis').scrollLeft=ondePainel=0;pontos();
   const tv=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;$$('.vol').forEach(e=>e.textContent=tv);
+  $$('#rPw,#rDig,#rTv').forEach(b=>b.classList.toggle('vazio',rk&&!t.energia));
   $('mudo').setAttribute('aria-pressed',!!t.mudo);$$('.mudoB').forEach(b=>b.setAttribute('aria-pressed',!!t.mudo))}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
   $('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
@@ -3711,7 +3789,7 @@ let alvoLocal=null,tAlvo;
 async function ar(acao,valor){const ok=await manda('ar',{acao,valor});await le();return ok}
 function gira(d){const a=est.ar;if(!a.ligado){avisa('Ligue o ar primeiro.');return}vibra();
   const v=(alvoLocal??a.alvo??24)+d*a.passo;if(v<a.min||v>a.max){avisa(`O ar aceita de ${a.min} a ${a.max} graus.`);return}
-  alvoLocal=v;pintaAr();clearTimeout(tAlvo);tAlvo=setTimeout(async()=>{const x=alvoLocal;await manda('ar',{acao:'alvo',valor:x});if(alvoLocal===x)alvoLocal=null;le()},700)}
+  alvoLocal=v;pintaAr();pintaRem();clearTimeout(tAlvo);tAlvo=setTimeout(async()=>{const x=alvoLocal;await manda('ar',{acao:'alvo',valor:x});if(alvoLocal===x)alvoLocal=null;le()},700)}
 $('arMenos').onclick=()=>gira(-1);$('arMais').onclick=()=>gira(1);
 function chips(el,vals,nomes,atual,acao){if(mudou(el,[vals,atual]))$(el).replaceChildren(...vals.map(v=>{const b=document.createElement('button');b.textContent=nomes[v]||v.toLowerCase().replace(/_/g,' ');b.setAttribute('aria-pressed',v===atual);b.onclick=()=>{vibra();ar(acao,v)};return b}))}
 function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
@@ -3730,6 +3808,45 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
 $$('[data-p]').forEach(b=>b.onclick=()=>ar('paleta',b.dataset.p));
 let mexendo=false;
 $$('[data-m]').forEach(b=>b.onclick=async()=>{if(mexendo)return;vibra();if(est.ar.vertical)return ar('vertical',false);mexendo=true;pintaAr();try{await manda('paleta',{mais:b.dataset.m==='3'})}finally{mexendo=false;await le();if(est.ar&&est.ar.pronto)pintaAr()}});
+
+/* ar com os botoes do controle original: MODE e FAN passam pelas opcoes e so mandam quando voce para */
+let pend={},tPend={},tEd=null,tEdT,verAmb=0,ultimoVento='';
+const horas=m=>m<60?m+' min':Math.floor(m/60)+' h'+(m%60?' '+m%60:'');
+function passa(k,L){const a=est.ar,id=est.ativo;if(!L.length)return;const v=pend[k]??a[k];pend[k]=L[(L.indexOf(v)+1)%L.length];pintaRem();clearTimeout(tPend[k]);
+  tPend[k]=setTimeout(async()=>{const x=pend[k];if(est.ativo===id&&x!==est.ar[k])await manda('ar',{acao:k,valor:x});await le();if(pend[k]===x)delete pend[k];if(est.ar&&est.ar.pronto)pintaRem()},900)}
+function edita_h(n){tEd=n;clearTimeout(tEdT);if(n)tEdT=setTimeout(()=>{tEd=null;if(est.ar&&est.ar.pronto)pintaRem()},15000);pintaRem()}
+const soma_h=d=>edita_h({...tEd,em:Math.min(1440,Math.max(tEd.passo,tEd.em+d*tEd.passo))});
+const confirma_h=()=>{const e=tEd;edita_h(null);marca({acao:e.acao,em:e.em,agora:minutos()},'Marcando no ar…')};
+const REM={
+ pw:()=>$('energia').onclick(),
+ mais:()=>tEd&&est.ar.pelo_celular?soma_h(1):gira(1),menos:()=>tEd&&est.ar.pelo_celular?soma_h(-1):gira(-1),
+ modo:()=>passa('modo',est.ar.modos),vento:()=>passa('vento',est.ar.ventos.filter(v=>v!=='POWER')),
+ smart:()=>ar('modo','AUTO'),
+ jato:()=>{const a=est.ar;if(a.vento!=='POWER')ultimoVento=a.vento;return ar('vento',a.vento!=='POWER'?'POWER':a.ventos.includes(ultimoVento)?ultimoVento:a.ventos.find(v=>v!=='POWER'))},
+ ambiente:()=>{verAmb=Date.now()+5000;pintaRem();setTimeout(()=>est.ar&&est.ar.pronto&&pintaRem(),5100)},
+ sono:()=>edita_h({acao:'desligar',passo:60,sono:1,em:tEd&&tEd.sono?tEd.em%420+60:60}),
+ timer:()=>{const L=Object.keys(est.ar.horarios).sort(),i=tEd&&!tEd.sono?L.indexOf(tEd.acao)+1:0;edita_h(L[i]?{acao:L[i],passo:60,em:60}:null)},
+ hmais:()=>tEd?soma_h(1):avisa('Toque primeiro em TIMER ou COMFORT SLEEP.'),hmenos:()=>tEd?soma_h(-1):REM.hmais(),
+ set:()=>tEd?confirma_h():REM.hmais(),
+ cancela:async()=>{if(tEd)return edita_h(null);const L=Object.keys(est.ar.horarios).filter(k=>est.ar.horarios[k]);if(!L.length)return avisa('Nenhum horário marcado.');for(const acao of L)await marca({acao,cancelar:true},'Cancelando…')},
+ ton:()=>hs_h('ligar'),toff:()=>hs_h('desligar')};
+/* como no Hisense: um toque comeca, as setas mudam, outro toque confirma. Se ja tem horario, o toque cancela */
+function hs_h(acao){if(tEd&&tEd.acao===acao)return confirma_h();if(est.ar.horarios[acao])return marca({acao,cancelar:true},'Cancelando…');edita_h({acao,passo:30,em:60})}
+const SEMPRE=['pw','ambiente','sono','timer','hmais','hmenos','set','cancela','ton','toff','mais','menos'];
+$$('[data-r]').forEach(b=>b.onclick=()=>{const k=b.dataset.r;if(!est.ar||!est.ar.pronto)return;if(k!=='pw')vibra();if(!est.ar.ligado&&!SEMPRE.includes(k))return avisa('Ligue o ar primeiro.');(REM[k]||(()=>ar(k,!est.ar[k])))()});
+function pintaRem(){const id=original();if(id!=='arlg'&&id!=='arhs')return;const a=est.ar,cx=$('v-'+id),g=v=>v==null?'–':String(v).replace('.',',')+'°',H=a.horarios||{};
+  if(mudou('rem',est.ativo)){pend={};tEd=null;verAmb=0}
+  const tem={sono:'desligar'in H,timer:Object.keys(H).length,set:Object.keys(H).length,hmais:Object.keys(H).length,hmenos:Object.keys(H).length,cancela:Object.keys(H).length,ton:'ligar'in H,toff:'desligar'in H,jato:a.ventos.includes('POWER'),smart:a.modos.includes('AUTO'),modo:a.modos.length,vento:a.ventos.length,ambiente:a.ambiente!=null};
+  const liga={jato:a.vento==='POWER',smart:a.modo==='AUTO',ton:!!H.ligar,toff:!!H.desligar,timer:!!(H.ligar||H.desligar),luz:a.luz===false};
+  cx.querySelectorAll('[data-r]').forEach(b=>{const k=b.dataset.r;b.classList.toggle('sem',!(k in tem?tem[k]:!['economia','silencio','rapido','dormir','vertical','lados','luz'].includes(k)||a[k]!=null));
+    const v=k in liga?liga[k]:['economia','silencio','rapido','dormir','vertical','lados'].includes(k)?!!a[k]:null;if(v!=null)b.setAttribute('aria-pressed',(a.ligado||['ton','toff','timer'].includes(k))&&v)});
+  const poe=(k,t)=>{const e=cx.querySelector(`[data-v=${k}]`);if(e.textContent!==t)e.textContent=t},m=pend.modo??a.modo,v=pend.vento??a.vento,amb=verAmb>Date.now(),d=new Date();
+  cx.querySelector('.visor').classList.toggle('ed',!!tEd);poe('erro',a.erro||a.recado||'');
+  if(tEd){const f=new Date(Date.now()+tEd.em*60000);poe('modo',tEd.acao==='ligar'?'LIGAR':'DESLIGAR');poe('vento','');poe('alvo',horas(tEd.em));poe('lado','às '+dois(f.getHours())+':'+dois(f.getMinutes()));
+    poe('base',a.pelo_celular?'▲▼ mudam o tempo. Toque de novo em '+(tEd.acao==='ligar'?'TIMER ON':'TIMER OFF')+' para confirmar.':'▲▼ do SET UP mudam o tempo. SET confirma.');return}
+  poe('modo',a.ligado?MODOS[m]||m||'':'Desligado');poe('vento',a.ligado&&v?'Vento '+(VENTOS[v]||v).toLowerCase():'');
+  poe('alvo',amb?g(a.ambiente):a.ligado?g(alvoLocal??a.alvo):'– –');poe('lado',amb?'Ambiente':(id==='arhs'&&a.ambiente!=null?'Ambiente '+g(a.ambiente)+'\n':'')+dois(d.getHours())+':'+dois(d.getMinutes()));
+  poe('base',[...(a.ligado?[['economia','Economia'],['silencio','Silencioso'],['rapido','Super'],['dormir','Dormir'],['vertical','Oscila ↕'],['lados','Oscila ↔']].filter(c=>a[c[0]]).map(c=>c[1]):[]),...['ligar','desligar'].filter(k=>H[k]).map(k=>(k==='ligar'?'Liga às ':'Desliga às ')+quando(H[k]))].join(' · '))}
 
 /* horario do ar */
 let hAcao='desligar',hOcup=false;
@@ -3763,28 +3880,29 @@ const TX={
  desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
  semRoku:['Roku fora do Wi-Fi','Confira se ele está ligado na tomada e se o celular está no mesmo Wi-Fi que ele. A conexão volta sozinha.'],
  ar:['Lendo o ar-condicionado','Leva alguns segundos.'],arErro:['Não consegui falar com o ar','']};
-function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle','original','numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle',...REMS,'numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
   const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto,luz=est.tipo==='ir'&&!!est.ir;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
   $('nome').textContent=d?d.nome:'Controle de Casa';
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
   $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
-  if(d&&d.comodo&&d.modelo==null)$('sit').textContent=d.comodo+' · '+$('sit').textContent;
   $('energia').hidden=!((s==='conectada'||s==='desligada')&&est.tv.energia!==false||arOk);if(!est.tv)$('alerta').hidden=true;$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
-  pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();if(luz)pintaLuz();
+  pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk){pintaAr();pintaRem()}if(luz)pintaLuz();
   let v=folha;
   if((!v||v==='aparelhos')&&!est.aparelhos.length)v='adicionar';
   const ini=['aparelhos','adicionar','editar','conta','hisense','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle de Casa';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
   if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'&&!est.tv.energia?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
-  const org=original(),era=$('v-original').hidden;if(org&&v==='numeros')v=aba='controle';if(org&&v==='controle')v='original';
-  const tem=s==='conectada'&&!!d&&d.modelo!=null&&(v==='controle'||v==='original');$('modelo').hidden=!tem;
-  if(tem&&mudou('modelo',org)){$('modelo').querySelector('use').setAttribute('href',org?'#i-roda':'#i-teclas');$('modelo').setAttribute('aria-label',org?'Trocar para o controle simples':'Trocar para o controle igual ao da TV')}
-  $('nav').querySelector('[data-aba=numeros]').hidden=org;$('nav').classList.toggle('tres',org);
-  mostra(v);$('nav').hidden=s!=='conectada'||!!folha;if((v==='original')===era)topo();
-  $$('nav button').forEach(b=>b.dataset.aba===(v==='original'?'controle':v)?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
+  const org=original(),era=remNaTela();if(org&&v==='numeros')v=aba='controle';if(org&&(v==='controle'||v==='ar'))v=org;
+  const tem=!!d&&d.modelo!=null&&(v==='controle'||v==='ar'||REMS.includes(v));$('modelo').hidden=!tem;
+  if(tem&&mudou('modelo',[org,est.tipo])){$('modelo').querySelector('use').setAttribute('href',org?'#i-roda':'#i-teclas');$('modelo').setAttribute('aria-label',org?'Trocar para o controle simples':'Trocar para o controle igual ao '+(est.tipo==='ar'?'do ar':'da TV'))}
+  /* o comodo so aparece se couber e se o nome ja nao disser */
+  if(d&&d.comodo&&!ini){const so=$('sit').textContent;if(!d.nome.toLowerCase().includes(d.comodo.toLowerCase())){$('sit').textContent=d.comodo+' · '+so;if($('sit').scrollWidth>$('sit').clientWidth)$('sit').textContent=so}}
+  $('nav').querySelector('[data-aba=numeros]').hidden=!!org;$('nav').classList.toggle('tres',!!org);
+  mostra(v);$('nav').hidden=s!=='conectada'||!!folha;if(remNaTela()!==era)topo();
+  $$('nav button').forEach(b=>b.dataset.aba===(REMS.includes(v)?'controle':v)?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
     est=n;if(parado){parado=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
   catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent='O programa parou';$('cP').textContent='Abra o Termux, digite controle e toque em Enter.';
@@ -3909,6 +4027,8 @@ class Pedido(BaseHTTPRequestHandler):
                 g.tv().clicar()
             elif c == "app":
                 g.tv().abrir(texto_de(d, "id"))
+            elif c == "canal":
+                g.tv().canal(texto_de(d, "numero"))
             elif c == "entrada":
                 g.tv().trocar_entrada(texto_de(d, "id"))
             elif c == "texto":
