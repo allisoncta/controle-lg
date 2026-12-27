@@ -41,7 +41,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.8"
+VERSAO = "1.9"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -2527,6 +2527,7 @@ main>section.meio{margin:auto 0}
 .tile{min-height:0;min-width:0;padding:0 4px;border-radius:14px;background:var(--tecla2);overflow:hidden;position:relative;font-size:12px;line-height:1.15;overflow-wrap:anywhere;display:grid;place-items:center}
 .tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:inherit}
 .pm{display:grid;grid-template-columns:1fr 2fr;gap:10px}.pm.sv{grid-template-columns:1fr}
+.tile.rk img{object-fit:cover}
 .midia{display:grid;grid-template-rows:1fr 1fr;gap:10px;height:100%;min-height:0}
 .barra{display:flex;background:var(--tecla);border-radius:999px;overflow:hidden}
 .barra button{flex:1;height:100%;min-height:0;border-radius:0;background:none;display:grid;place-items:center;font-size:15px;padding:0}
@@ -2574,7 +2575,8 @@ main>section.meio{margin:auto 0}
 h1{font-size:24px;line-height:1.2;margin:0;font-weight:650}
 h2{font-size:16px;font-weight:600;margin:14px 0 0}
 .topo{display:flex;align-items:center;gap:6px;margin-left:-12px}
-.topo button{background:none}
+.topo button{background:none}.dentro #seta{display:none}
+#v-apps .topo{position:sticky;top:-4px;z-index:2;background:var(--fundo);margin-right:-16px;padding:2px 0}#hApp{scroll-margin-top:60px}
 input[type=text],input[type=password],input[type=time]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
 .botao{display:grid;place-items:center;min-height:54px;border-radius:14px;background:var(--cor);color:#17191c;font-weight:600;text-decoration:none}
 p{margin:0}.dica{color:var(--txt2);font-size:15px}
@@ -2697,12 +2699,14 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div data-bloco="atalhos" id="atalhos"></div>
 </div>
 
-<section id="v-numeros" class="meio" hidden></section>
+<section id="v-numeros" hidden></section>
 <section id="v-apps" hidden>
+<div class="topo"><button class="red volta" aria-label="Voltar ao controle"><svg><use href="#i-e"/></svg></button><h1>Apps</h1></div>
 <h2 id="hEnt" style="margin-top:4px">Entradas</h2><div id="lEnt" class="lista"></div>
-<h2>Aplicativos</h2><p class="dica">A estrela põe o app nos atalhos do controle.</p><div id="lApp" class="lista"></div>
+<h2 id="hApp">Aplicativos</h2><p class="dica">A estrela põe o app nos atalhos do controle.</p><div id="lApp" class="lista"></div>
 </section>
-<section id="v-texto" class="meio" hidden>
+<section id="v-texto" hidden>
+<div class="topo"><button class="red volta" aria-label="Voltar ao controle"><svg><use href="#i-e"/></svg></button><h1>Teclado</h1></div>
 <p class="dica" id="dicaTx">Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.</p>
 <form id="fT" class="lista"><label for="tx" class="dica">Texto para a TV</label><input type="text" id="tx" autocomplete="off" enterkeyhint="send"><button class="pri">Enviar para a TV</button></form>
 <div class="l c2"><button id="apaga">Apagar uma letra</button><button id="conf">Confirmar busca</button></div>
@@ -2819,7 +2823,7 @@ const icone=n=>`<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const NUM=()=>'<div class="l c3 num">'+['1','2','3','4','5','6','7','8','9','–','0'].map(n=>`<button data-b="${n==='–'?'DASH':n}"${n==='–'?' aria-label="Traço"':''}>${n}</button>`).join('')+'<button data-b="ENTER" style="font-size:18px">OK</button></div>';
 const COR=()=>'<div class="l c4 cor">'+[['RED','vermelho','#ff6157'],['GREEN','verde','#3fb984'],['YELLOW','amarelo','#f3cc3a'],['BLUE','azul','#6fa0f0']].map(c=>`<button data-b="${c[0]}" aria-label="Botão ${c[1]}"><i style="background:${c[2]}"></i></button>`).join('')+'</div>';
 const MID=()=>'<div class="l c4 txt14">'+[['REWIND','Recuar'],['PLAY','Tocar'],['PAUSE','Pausar'],['FASTFORWARD','Avançar']].map(c=>`<button data-b="${c[0]}">${c[1]}</button>`).join('')+'</div>';
-$('v-numeros').innerHTML=NUM()+COR()+MID()+'<div class="l c4 txt14"><button data-b="GUIDE">Guia</button><button data-b="LIST">Canais</button><button data-b="INFO">Info</button><button data-b="EXIT">Sair</button></div>';
+$('v-numeros').innerHTML='<div class="topo"><button class="red volta" aria-label="Voltar ao controle"><svg><use href="#i-e"/></svg></button><h1 id="tNum">Números</h1></div>'+NUM()+COR()+MID()+'<div class="l c4 txt14"><button data-b="GUIDE">Guia</button><button data-b="LIST">Canais</button><button data-b="INFO">Info</button><button data-b="EXIT">Sair</button></div>';
 for(const[k,h]of[['numeros','<div class="barras6 num">'+['1','2','3','4','5','6','7','8','9','0'].map(n=>`<button data-b="${n}">${n}</button>`).join('')+'<button data-b="DASH" aria-label="Traço">–</button><button data-b="ENTER" style="font-size:16px">OK</button></div>'],['cores',COR()]]){const d=document.createElement('div');d.dataset.bloco=k;d.className='pagina';d.innerHTML=h;$('pecas').append(d)}
 const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p]));
 const NOMES={midia:'Volume, tocar e avançar',volume:'Volume, números e canal',atalhos:'Atalhos de apps',cores:'Botões coloridos',numeros:'Números'};
@@ -2846,7 +2850,8 @@ $('mToque').onclick=()=>{vibra();modo($('area').hidden)};
 const paginas=()=>[...$$('#paineis .pagina')].filter(p=>p.offsetWidth);
 function pontos(){const P=paginas();if(!P.length){$('pontos').replaceChildren();return}const c=$('paineis'),k=Math.min(P.length-1,Math.max(0,Math.round(c.scrollLeft/(P[0].offsetWidth+16))));
   if(mudou('pag',[P.length,k]))$('pontos').replaceChildren(...(P.length>1?P:[]).map((_,i)=>{const d=document.createElement('i');if(i===k)d.className='a';return d}))}
-$('paineis').addEventListener('scroll',pontos,{passive:true});
+let ondePainel=0;
+$('paineis').addEventListener('scroll',()=>{if($('paineis').offsetWidth)ondePainel=$('paineis').scrollLeft;pontos()},{passive:true});
 (()=>{const a=$('area'),d=new Map();let ax=0,ay=0,rol=0,andou=0,t0=0,dois=false,ocup=false;
   async function envia(){if(ocup)return;ocup=true;
     while(Math.abs(ax)>=1||Math.abs(ay)>=1||Math.abs(rol)>=12){
@@ -2867,7 +2872,16 @@ function bi(ic,rot,fn,pres){const b=document.createElement('button');b.type='but
 function linha(...x){const d=document.createElement('div');d.className='linha';d.append(...x);return d}
 const ajusta=d=>manda('ajustes',d).then(le);
 
-$('troca').onclick=()=>{if(folha!=='aparelhos'){vibra();ir('aparelhos')}};
+/* voltar: um passo de cada vez, pela seta ou pelo botao do celular */
+const emAba=()=>!folha&&aba!=='controle'&&!!est.tv&&est.tv.situacao==='conectada';
+const noInicio=()=>folha==='aparelhos'||!est||!est.aparelhos.length;
+function volta(){if(noInicio())return;if(folha==='ajustes')ir(antesAj);else if(folha==='voz')ir('');else if(folha)ir('aparelhos');else if(emAba()){aba='controle';pinta();document.querySelector('main').scrollTop=0;$('paineis').scrollLeft=ondePainel}else ir('aparelhos')}
+let ignora=false;
+function guarda(){const g=!!(history.state&&history.state.g);if(!noInicio()&&!g)history.pushState({g:1},'');else if(noInicio()&&g&&!ignora){ignora=true;history.back()}}
+if(history.state)history.replaceState(null,'');
+window.addEventListener('popstate',()=>{if(ignora){ignora=false;return}volta();guarda()});
+$$('.volta').forEach(b=>b.onclick=()=>{vibra();volta()});
+$('troca').onclick=()=>{if(!noInicio()||folha!=='aparelhos'){vibra();volta()}};
 const saiAj=()=>{vibra();ir(antesAj)};$('voltaAj').onclick=saiAj;
 $('engrenagem').onclick=()=>{if(folha==='ajustes'){saiAj();return}vibra();antesAj=folha==='aparelhos'?folha:'';ir('ajustes')};
 $('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
@@ -2901,13 +2915,13 @@ const apps=()=>est.tv?est.tv.apps:[];
 const autoFav=()=>FAV.map(f=>apps().find(a=>f.test(a.nome.trim()))).filter(Boolean);
 const favs=()=>est.ajustes.favoritos===null?autoFav():est.ajustes.favoritos.map(n=>apps().find(a=>a.nome===n)).filter(Boolean);
 function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca==='roku';
-  if(mudou('botoes',[t.marca,t.botoes])){const tem=n=>!t.botoes||t.botoes.includes(n);
+  if(mudou('botoes',[t.marca,t.botoes,!t.entradas.length])){const tem=n=>!t.botoes||t.botoes.includes(n);
     $$('[data-b]').forEach(b=>b.hidden=!tem(b.dataset.b));
-    $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=cores],[data-bloco=numeros],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
+    $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=cores],[data-bloco=numeros],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.dataset.bloco==='numeros'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
     $('mToque').hidden=$('bNum').hidden=rk;if(rk)modo(false);
     $$('.cv').forEach(e=>e.classList.toggle('vazio',!tem('VOLUMEUP')));PECAS.midia.classList.toggle('sv',!tem('VOLUMEUP'));
     /* no Roku a mesma tecla toca e pausa; na LG sao duas */
-    if(rk)$('bPausa').hidden=true;$('bPlay').querySelector('use').setAttribute('href',rk?'#i-pp':'#i-play');$('bPlay').setAttribute('aria-label',rk?'Tocar ou pausar':'Tocar');$('nomeNum').textContent=rk?'Mídia':'Números';
+    if(rk)$('bPausa').hidden=true;$('bPlay').querySelector('use').setAttribute('href',rk?'#i-pp':'#i-play');$('bPlay').setAttribute('aria-label',rk?'Tocar ou pausar':'Tocar');$('nomeNum').textContent=$('tNum').textContent=rk?'Mídia':'Números';
     $('bEntradas').querySelector('span').textContent=rk&&!t.entradas.length?'Apps':'Entradas';$('hEnt').hidden=$('lEnt').hidden=rk&&!t.entradas.length;
     $('dicaTx').textContent=rk?'No Roku, abra primeiro a tela de busca. Depois escreva aqui e envie.':'Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.'}
   $('alerta').textContent=t.alerta||'';$('alerta').hidden=!t.alerta;
@@ -2915,10 +2929,10 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
     $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>ajusta({favoritos:tem?F.filter(n=>n!==a.nome):[...F,a.nome]}),tem))}));
     if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
     $('lEnt').replaceChildren(...(rk?[]:[bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'}))]),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
-    const T=[...favs().map(a=>{const b=bt(a.nome,abre(a),'','tile');b.setAttribute('aria-label',a.nome);if(a.cor)b.style.background=a.cor;
-      if(a.icone){const g=new Image();g.alt='';g.draggable=false;g.onerror=()=>g.remove();g.src='/api/icone?tv='+encodeURIComponent(est.ativo.slice(3))+'&app='+encodeURIComponent(a.id);b.append(g)}return b}),bt('Todos',()=>{aba='apps';folha='';pinta()},'','tile')];
+    const T=[...favs().map(a=>{const b=bt(a.nome,abre(a),'',rk?'tile rk':'tile');b.setAttribute('aria-label',a.nome);if(a.cor)b.style.background=a.cor;
+      if(a.icone){const g=new Image();g.alt='';g.draggable=false;g.onerror=()=>g.remove();g.src='/api/icone?tv='+encodeURIComponent(est.ativo.slice(3))+'&app='+encodeURIComponent(a.id);b.append(g)}return b}),bt('Todos',()=>{aba='apps';folha='';pinta();document.querySelector('main').scrollTop=0;if(!$('hEnt').hidden)$('hApp').scrollIntoView()},'','tile')];
     const pg=[];while(T.length){const d=document.createElement('div');d.className='pagina tiles';d.append(...T.splice(0,8));pg.push(d)}$('atalhos').replaceChildren(...pg);marcas.pag=''}
-  if(mudou('dev',est.ativo))$('paineis').scrollLeft=0;pontos();
+  if(mudou('dev',est.ativo))$('paineis').scrollLeft=ondePainel=0;pontos();
   const tv=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;$$('.vol').forEach(e=>e.textContent=tv);
   $('mudo').setAttribute('aria-pressed',!!t.mudo)}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
@@ -3029,7 +3043,7 @@ function pinta(){if(!est||parado)return;
   let v=folha;
   if((!v||v==='aparelhos')&&!est.aparelhos.length)v='adicionar';
   const ini=['aparelhos','adicionar','editar','conta','hisense'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
-  $('troca').setAttribute('aria-label',ini?'Início':'Voltar ao início');
+  $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
   if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
