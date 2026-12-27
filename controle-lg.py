@@ -42,7 +42,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.12"
+VERSAO = "1.13"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -1407,6 +1407,7 @@ HS_MODOS = {"0": "FAN", "1": "HEAT", "2": "COOL", "3": "AIR_DRY", "4": "AUTO"}
 HS_VENTOS = {"0": "AUTO", "5": "LOW", "6": "LOW_MID", "7": "MID", "8": "MID_HIGH", "9": "HIGH"}
 HS_CHAVES = {"vertical": "t_up_down", "lados": "t_left_right", "economia": "t_eco",
              "silencio": "t_fan_mute", "rapido": "t_super", "dormir": "t_sleep"}
+HS_PALETA = "765432"          # posicoes fixas da paleta, de cima para baixo (0 e 1 oscilam)
 HS_ENTRAR = ("A Hisense pediu para entrar de novo. Na tela inicial, toque em "
              "Adicionar ar-condicionado Hisense e entre com a senha.")
 
@@ -1657,6 +1658,11 @@ class ContaHisense:
                 return None
             return e[k] not in ("0", "")
 
+        # so mostra a posicao quando o ar informa e aceita posicoes fixas
+        aceitas = val.get("t_swing_angle", "").split(",")
+        alturas = [v for v in HS_PALETA if not val or v in aceitas] if "t_swing_angle" in e else []
+        paleta = {"total": len(alturas), "lugar": alturas.index(e["t_swing_angle"]) + 1
+                  if e["t_swing_angle"] in alturas and e.get("t_up_down") != "1" else None} if len(alturas) > 1 else None
         modo, alvo = HS_MODOS.get(e.get("t_work_mode")), numero("t_temp")
         alvo = alvo or None                 # 0 quer dizer: modo sem temperatura
         faixas = [(int(x), int(y)) for x, y in re.findall(r"(\d+)~(\d+)", val.get("t_temp", ""))]
@@ -1670,6 +1676,7 @@ class ContaHisense:
             "vento": HS_VENTOS.get(e.get("t_fan_speed")), "ventos": opcoes("t_fan_speed", HS_VENTOS),
             "horarios": {k: {"fim": int(m[k])} if m.get(k) else None for k in ("ligar", "desligar")},
             "pelo_celular": True, "recado": self._recados.get(ident, ""),
+            "paleta": paleta, "_alturas": alturas,
             **{n: chave(n) for n in HS_CHAVES},
         }
 
@@ -1697,6 +1704,15 @@ class ContaHisense:
                     or not est["min"] <= valor <= est["max"]:
                 raise Falha("O ar aceita de %g a %g graus." % (est["min"], est["max"]))
             muda = {"t_temp": "%d" % round(valor)}
+        elif acao == "paleta" and est["paleta"] and valor in ("cima", "baixo"):
+            p = est["paleta"]
+            # oscilando nao da para saber onde ela esta: comeca do meio
+            lugar = (p["total"] + 1) // 2 if p["lugar"] is None else p["lugar"] + (1 if valor == "baixo" else -1)
+            if not 1 <= lugar <= p["total"]:
+                raise Falha("A paleta já está toda para %s." % valor)
+            muda = {"t_swing_angle": est["_alturas"][lugar - 1]}
+            if self._estados[ident].get("t_up_down") == "1":
+                muda["t_up_down"] = "0"
         elif acao in HS_CHAVES and est[acao] is not None:
             muda = {HS_CHAVES[acao]: "1" if valor else "0"}
         else:
@@ -1764,6 +1780,8 @@ class ContaHisense:
 TECLAS_LUZ = ("mais menos desliga liga vermelho verde azul branco "
               "laranja celeste anil piscar ambar ciano roxo estrobo "
               "amarelo petroleo rosa suave volta toca avanca troca").split()
+# Repetir estas nao muda o resultado; repetir brilho ou musica mudaria.
+FIRMES_LUZ = set(TECLAS_LUZ) - set("mais menos volta toca avanca piscar estrobo suave troca".split())
 CODIGOS_LUZ = (
     (0x00, 0xEF, list(range(24))),
     (0x00, 0xFF, [0x05, 0x04, 0x06, 0x07, 0x09, 0x08, 0x0A, 0x0B, 0x0D, 0x0C, 0x0E, 0x0F,
@@ -1773,7 +1791,7 @@ CODIGOS_LUZ = (
 )
 
 
-def pulsos_nec(a, b, comando, repete=1):
+def pulsos_nec(a, b, comando, repete=1, inteiro=1):
     """Tempos em microssegundos: aceso, apagado, aceso..."""
     p = [9000, 4500]
     for byte in (a, b, comando, comando ^ 0xFF):
@@ -1781,6 +1799,7 @@ def pulsos_nec(a, b, comando, repete=1):
             p += [560, 1690 if byte >> i & 1 else 560]
     p += [560]
     p.append(108000 - sum(p))
+    p *= inteiro
     for _ in range(repete):         # e o que o controle manda enquanto o botao fica apertado
         p += [9000, 2250, 560, 96190]
     return p
@@ -1896,7 +1915,8 @@ class Emissores:
             raise Falha("Pedido inválido.")
         a, b, codigos = CODIGOS_LUZ[aparelho.get("codigos", 0) % len(CODIGOS_LUZ)]
         # curto troca a musica; segurando, muda o volume
-        self.mandar(aparelho, pulsos_nec(a, b, codigos[TECLAS_LUZ.index(nome)], 9 if tecla in segura else 1))
+        self.mandar(aparelho, pulsos_nec(a, b, codigos[TECLAS_LUZ.index(nome)],
+                                       9 if tecla in segura else 1, 3 if nome in FIRMES_LUZ else 1))
 
 
 REDE_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1977,8 +1997,10 @@ class ServidorEmissor(ThreadingHTTPServer):
             json.dump(self.dados, f)
         os.replace(ARQ_EMISSOR + ".tmp", ARQ_EMISSOR)
 
-    def novo_codigo(self):
+    def novo_codigo(self, calado=False):
         self.erros, self.codigo = 0, "%06d" % secrets.randbelow(10 ** 6)
+        if calado:
+            return
         print("\n  Codigo para conectar:  %s %s\n" % (self.codigo[:3], self.codigo[3:]), flush=True)
 
     def parear(self, codigo):
@@ -1992,8 +2014,9 @@ class ServidorEmissor(ThreadingHTTPServer):
             token = secrets.token_hex(24)
             self.dados["tokens"] = (self.dados["tokens"] + [token])[-8:]
             self._salvar()
-            self.novo_codigo()
-            print("  Conectado. Pode deixar este celular aqui, na tomada.", flush=True)
+            self.novo_codigo(calado=True)
+            print("\n  CONECTADO. Pode deixar este celular aqui, na tomada.\n"
+                  "  Para conectar mais um celular, feche e abra de novo.\n", flush=True)
             return token
 
     def conhece(self, token):
@@ -2006,6 +2029,7 @@ class ServidorEmissor(ThreadingHTTPServer):
             raise Falha("Pedido inválido.")
         with self.trava:
             saida = comando_ir("termux-infrared-transmit", "-f", str(freq), ",".join(map(str, pulsos)))
+        print("  %s  %s" % (time.strftime("%H:%M:%S"), "FALHOU: " + saida[:100] if saida else "sinal enviado"), flush=True)
         if saida:
             raise Falha("O outro celular não conseguiu mandar o sinal: " + saida[:150])
 
@@ -2464,7 +2488,7 @@ class Voz:
             if achar_hora(t, self.agora):
                 raise Falha("Horário só dá para marcar em um ar por vez. Diga: desliga o ar às 23 horas.")
             return self._desligar_tudo(), antes
-        fala_ar = tem(r"ar|ar condicionado|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
+        fala_ar = tem(r"ar|ar condicionado|paleta|aleta|palheta|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
                       r"horarios?|temporizador|timer|agendamento|esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
         fala_tv = tem(r"tv|teve|televisao|roku|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
         fala_luz = tem(r"luz|luzes|lampada|lampadas|abajur|brilho|acend\w+")
@@ -2578,6 +2602,12 @@ class Voz:
             if e["ligado"] and e["alvo"] is not None:
                 fala.append("ar em " + graus(e["alvo"]))
             return ", ".join(fala) or "O ar não informou a temperatura"
+        if tem("paleta|aleta|palheta") and tem(r"sobe|subir|suba|levanta\w*|cima|desce|descer|desca|abaix\w+|baixa|baixo"):
+            if not e.get("paleta"):
+                raise Falha("Este ar só oscila a paleta. Diga: oscilar, e depois: parar de oscilar.")
+            rumo = "cima" if tem(r"sobe|subir|suba|levanta\w*|cima") else "baixo"
+            manda("paleta", rumo)
+            return "Paleta um pouco para " + rumo
         if tem(r"oscila\w*|balanca\w*|girar?"):
             if e["vertical"] is None and e["lados"] is None:
                 raise Falha("Este ar não muda a oscilação pelo aplicativo.")
@@ -3005,7 +3035,7 @@ h2{font-size:16px;font-weight:600;margin:14px 0 0}
 .topo{display:flex;align-items:center;gap:6px;margin-left:-12px}
 .topo button{background:none}.dentro #seta{display:none}
 #v-apps .topo{position:sticky;top:-4px;z-index:2;background:var(--fundo);margin-right:-16px;padding:2px 0}#hApp{scroll-margin-top:60px}
-input[type=text],input[type=password],input[type=time]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
+input[type=text],input[type=password],select{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
 .botao{display:grid;place-items:center;min-height:54px;border-radius:14px;background:var(--cor);color:#17191c;font-weight:600;text-decoration:none}
 p{margin:0}.dica{color:var(--txt2);font-size:15px}
 a{color:#a9caff}
@@ -3031,9 +3061,13 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .graus button svg{width:32px;height:32px}
 .graus div{text-align:center}
 #alvo{font-size:84px;line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
-input[type=time]{color:var(--txt);font-family:inherit;color-scheme:dark}
+select{color:var(--txt);font-family:inherit;color-scheme:dark}
+#fHora{align-items:center}#fHora select{flex:1;min-width:0;padding:0 10px;font-size:20px}#fHora button{flex:1.3;min-height:54px}
 #fHora input,#fV input{flex:1;min-width:0}#fHora button,#fV button{flex:none;padding:0 22px}
 #hMarcas:empty{display:none}
+#arPal h2{margin-bottom:14px}#palTxt{margin-top:12px}
+#arPal button svg{display:block;margin:auto}
+@media(max-width:270px){button{padding-left:4px;padding-right:4px}main{overflow-wrap:anywhere}}
 .barras6{display:grid;grid-template-columns:repeat(6,1fr);grid-template-rows:1fr 1fr;gap:8px;height:100%}.barras6 button{min-height:0;padding:0}.pagina>.cor{height:100%;align-items:stretch}.pagina>.cor button{height:100%}
 .fraco #alvo{color:var(--txt2)}
 nav{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--tecla);padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
@@ -3148,13 +3182,14 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <p id="arErro" class="dica" style="color:#ff9b94" role="alert"></p>
 <h2 id="hModo">Modo</h2><div id="arModos" class="chips"></div>
 <h2 id="hVento">Vento</h2><div id="arVentos" class="chips"></div>
+<div id="arPal" hidden><h2>Direção do vento</h2><div class="l c2"><button data-p="cima" aria-label="Subir a paleta"><svg><use href="#i-u"/></svg></button><button data-p="baixo" aria-label="Descer a paleta"><svg><use href="#i-d"/></svg></button></div><p class="dica" id="palTxt" aria-live="polite"></p></div>
 <div id="arChaves" class="lista" style="margin-top:6px"></div>
 <div id="arHora" class="lista" style="gap:10px"><h2>Horário</h2>
 <div id="hMarcas" class="lista"></div>
 <div id="hAcao" class="chips" style="grid-template-columns:1fr 1fr"><button data-h="desligar">Desligar</button><button data-h="ligar">Ligar</button></div>
 <p id="hTit" class="dica"></p>
 <div id="hEm" class="chips"></div>
-<form id="fHora" class="linha"><input type="time" id="hh"><button id="hBt">Marcar</button></form>
+<form id="fHora" class="linha"><select id="hh"></select><b aria-hidden="true">:</b><select id="hm"></select><button id="hBt">Marcar</button></form>
 <p id="hRec" class="dica" role="status"></p><p id="hNota" class="dica"></p></div>
 </section>
 
@@ -3460,7 +3495,10 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
   pintaHora();
   chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
+  {const p=a.paleta;$('arPal').hidden=!p&&a.vertical==null;$$('[data-p]').forEach(b=>b.parentElement.hidden=!p);$('palTxt').textContent=p?(p.lugar?'Altura '+p.lugar+' de '+p.total+', contando de cima':'Oscilando. Toque em uma seta para parar e escolher a altura.'):'Para deixar a paleta parada, ligue a oscilação e desligue quando ela chegar onde você quer.'}
   if(mudou('chAr',[est.ativo,a.vertical,a.lados,a.economia,a.silencio,a.rapido,a.dormir]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia'],['silencio','Silencioso'],['rapido','Resfriamento rápido'],['dormir','Dormir']].filter(c=>a[c[0]]!=null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
+
+$$('[data-p]').forEach(b=>b.onclick=()=>ar('paleta',b.dataset.p));
 
 /* horario do ar */
 let hAcao='desligar',hOcup=false;
@@ -3471,14 +3509,17 @@ async function marca(d,txt){if(hOcup)return;hOcup=true;pintaHora();if(!est.ar.pe
   try{await manda('horario',d)}finally{hOcup=false;await le();pintaHora()}}
 for(const h of[1,2,3,4,6,8]){const b=document.createElement('button');b.textContent=h+' h';b.onclick=()=>{vibra();marca({acao:hAcao,em:h*60,agora:minutos()},'Marcando no ar…')};$('hEm').append(b)}
 $$('[data-h]').forEach(b=>b.onclick=()=>{vibra();hAcao=b.dataset.h;pintaHora()});
-$('fHora').onsubmit=e=>{e.preventDefault();const v=$('hh').value;if(!v){avisa('Escolha a hora.');$('hh').focus();return}
-  const[h,m]=v.split(':').map(Number);$('hh').blur();marca({acao:hAcao,relogio:h*60+m,agora:minutos()},'Marcando no ar…')};
+/* o relogio do Android ficava cortado na tela */
+for(const[id,n,p]of[['hh',24,1],['hm',60,1]])for(let i=0;i<n;i+=p)$(id).append(new Option(dois(i),i));
+{const n=(Math.floor(minutos()/30)+1)*30%1440;$('hh').value=Math.floor(n/60);$('hm').value=n%60}
+$('fHora').onsubmit=e=>{e.preventDefault();vibra();const h=+$('hh').value,m=+$('hm').value;
+  marca({acao:hAcao,relogio:h*60+m,agora:minutos()},'Marcando no ar…')};
 function pintaHora(){const H=est&&est.ar&&est.ar.horarios||{},ac=['desligar','ligar'].filter(k=>k in H);
   $('arHora').hidden=!ac.length;if(!ac.length)return;if(!ac.includes(hAcao))hAcao=ac[0];
   $('hAcao').hidden=ac.length<2;$$('[data-h]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.h===hAcao));
   const pc=!!est.ar.pelo_celular;$('hRec').textContent=est.ar.recado||'';$('hRec').hidden=!est.ar.recado;
   $('hNota').textContent=pc?'Quem manda na hora é este celular: deixe-o ligado, com internet e com o Termux aberto. Vale uma vez.':'O horário fica gravado no ar e funciona mesmo com o celular desligado.';
-  $('hTit').textContent=(hAcao==='ligar'?'Ligar':'Desligar')+' daqui a:';$('hh').setAttribute('aria-label','Hora para '+hAcao);
+  $('hTit').textContent=(hAcao==='ligar'?'Ligar':'Desligar')+' daqui a:';$('hh').setAttribute('aria-label','Hora para '+hAcao);$('hm').setAttribute('aria-label','Minutos para '+hAcao);
   $$('#hEm button,#hBt,#hMarcas button').forEach(b=>b.disabled=hOcup);
   const L=ac.filter(k=>H[k]).map(k=>[k,(k==='ligar'?'Liga às ':'Desliga às ')+quando(H[k])]);
   if(mudou('hMarcas',L))$('hMarcas').replaceChildren(...L.map(([k,t])=>bt(t,()=>marca({acao:k,cancelar:true},'Cancelando…'),'Toque para cancelar')))}
