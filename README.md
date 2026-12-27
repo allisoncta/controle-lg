@@ -1,1 +1,24 @@
-# controle-lg
+# Controle LG
+
+Controle remoto pelo celular para TVs LG (webOS) e ar-condicionado LG (ThinQ). Roda no Termux, no Android, em um arquivo só.
+
+## Instalar
+
+1. Instale o Termux pelo site f-droid.org.
+2. No Termux, rode:
+
+```
+pkg upgrade -y && pkg install -y python
+curl -fL -o controle-lg.py https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py
+python controle-lg.py
+```
+
+Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atualizar o controle** nos ajustes.
+
+## Privacidade
+
+O token da LG, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório.
+
+## Créditos
+
+O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0.

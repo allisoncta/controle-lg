@@ -1,0 +1,1780 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Controle LG - controle remoto para TVs LG (webOS) e ar-condicionado LG (ThinQ).
+
+Roda no Termux (Android) ou em qualquer computador com Python 3.8 ou mais novo.
+Nao precisa instalar mais nada. A pagina do controle so abre neste aparelho.
+
+Uso:
+  python controle-lg.py                  procura a TV sozinho
+  python controle-lg.py 192.168.0.50     adiciona a TV desse endereco IP
+  python controle-lg.py --esquecer       apaga tudo o que foi salvo
+  python controle-lg.py --voltar         volta para a versao anterior
+
+O texto de registro enviado a TV (MANIFESTO) e o usado por projetos abertos
+como o aiowebostv (licenca Apache 2.0).
+"""
+
+import base64
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSAO = "1.1"
+URL_ATUALIZACAO = os.environ.get(
+    "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
+PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
+PASTA = os.path.expanduser(os.environ.get("CONTROLE_PASTA", "~/.controle-lg"))
+ARQ_CONFIG = os.path.join(PASTA, "config.json")
+PORTA_WSS = int(os.environ.get("CONTROLE_TV_WSS", "3001"))
+PORTA_WS = int(os.environ.get("CONTROLE_TV_WS", "3000"))
+NO_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
+
+BOTOES = set(
+    "LEFT RIGHT UP DOWN ENTER BACK EXIT HOME MENU INFO GUIDE LIST DASH MUTE "
+    "VOLUMEUP VOLUMEDOWN CHANNELUP CHANNELDOWN RED GREEN YELLOW BLUE "
+    "PLAY PAUSE STOP REWIND FASTFORWARD SAP CC "
+    "0 1 2 3 4 5 6 7 8 9".split()
+)
+
+MANIFESTO = {
+    "forcePairing": False,
+    "pairingType": "PROMPT",
+    "manifest": {
+        "appVersion": "1.1",
+        "manifestVersion": 1,
+        "permissions": [
+            "LAUNCH", "LAUNCH_WEBAPP", "APP_TO_APP", "CLOSE", "TEST_OPEN",
+            "TEST_PROTECTED", "CONTROL_AUDIO", "CONTROL_DISPLAY",
+            "CONTROL_INPUT_JOYSTICK", "CONTROL_INPUT_MEDIA_RECORDING",
+            "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_INPUT_TV",
+            "CONTROL_POWER", "CONTROL_TV_SCREEN", "READ_APP_STATUS",
+            "READ_CURRENT_CHANNEL", "READ_INPUT_DEVICE_LIST",
+            "READ_NETWORK_STATE", "READ_RUNNING_APPS", "READ_TV_CHANNEL_LIST",
+            "WRITE_NOTIFICATION_TOAST", "READ_POWER_STATE",
+            "READ_COUNTRY_INFO", "CONTROL_INPUT_TEXT",
+            "CONTROL_MOUSE_AND_KEYBOARD", "READ_INSTALLED_APPS",
+            "READ_SETTINGS",
+        ],
+        "signatures": [{
+            "signatureVersion": 1,
+            "signature": (
+                "eyJhbGdvcml0aG0iOiJSU0EtU0hBMjU2Iiwia2V5SWQiOiJ0ZXN0LXNpZ25pbm"
+                "ctY2VydCIsInNpZ25hdHVyZVZlcnNpb24iOjF9.hrVRgjCwXVvE2OOSpDZ58hR"
+                "+59aFNwYDyjQgKk3auukd7pcegmE2CzPCa0bJ0ZsRAcKkCTJrWo5iDzNhMBWRy"
+                "aMOv5zWSrthlf7G128qvIlpMT0YNY+n/FaOHE73uLrS/g7swl3/qH/BGFG2Hu4"
+                "RlL48eb3lLKqTt2xKHdCs6Cd4RMfJPYnzgvI4BNrFUKsjkcu+WD4OO2A27Pq1n"
+                "50cMchmcaXadJhGrOqH5YmHdOCj5NSHzJYrsW0HPlpuAx/ECMeIZYDh6RMqaFM"
+                "2DXzdKX9NmmyqzJ3o/0lkk/N97gfVRLW5hA29yeAwaCViZNCP8iC9aO0q9fQoj"
+                "oa7NQnAtw=="
+            ),
+        }],
+        "signed": {
+            "appId": "com.lge.test",
+            "created": "20140509",
+            "localizedAppNames": {
+                "": "LG Remote App",
+                "ko-KR": "\ub9ac\ubaa8\ucee8 \uc571",
+                "zxx-XX": "\u041b\u0413 R\u044d\u043cot\u044d A\u041f\u041f",
+            },
+            "localizedVendorNames": {"": "LG Electronics"},
+            "permissions": [
+                "TEST_SECURE", "CONTROL_INPUT_TEXT",
+                "CONTROL_MOUSE_AND_KEYBOARD", "READ_INSTALLED_APPS",
+                "READ_LGE_SDX", "READ_NOTIFICATIONS", "SEARCH",
+                "WRITE_SETTINGS", "WRITE_NOTIFICATION_ALERT", "CONTROL_POWER",
+                "READ_CURRENT_CHANNEL", "READ_RUNNING_APPS",
+                "READ_UPDATE_INFO", "UPDATE_FROM_REMOTE_APP",
+                "READ_LGE_TV_INPUT_EVENTS", "READ_TV_CURRENT_TIME",
+            ],
+            "serial": "2f930e2d2cfe083771f68e4fe7bb07",
+            "vendorId": "com.lge",
+        },
+    },
+}
+
+
+class Falha(Exception):
+    """Erro com mensagem pronta para mostrar na tela."""
+
+
+# --------------------------------------------------------------- WebSocket
+
+class WebSocket:
+    """Cliente WebSocket minimo, so com a biblioteca padrao."""
+
+    def __init__(self, url, espera=4):
+        p = urllib.parse.urlsplit(url)
+        seguro = p.scheme == "wss"
+        porta = p.port or (443 if seguro else 80)
+        s = socket.create_connection((p.hostname, porta), timeout=espera)
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if seguro:
+                # As TVs usam certificado proprio e, as vezes, criptografia antiga.
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+                        ctx.minimum_version = ssl.TLSVersion.TLSv1
+                    except (ssl.SSLError, ValueError):
+                        pass
+                s = ctx.wrap_socket(s, server_hostname=p.hostname)
+            chave = base64.b64encode(os.urandom(16)).decode()
+            caminho = (p.path or "/") + ("?" + p.query if p.query else "")
+            s.sendall((
+                "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+                % (caminho, p.hostname, porta, chave)).encode())
+            dados = b""
+            while b"\r\n\r\n" not in dados:
+                parte = s.recv(4096)
+                if not parte or len(dados) > 65536:
+                    raise OSError("resposta invalida")
+                dados += parte
+            cab, self._sobra = dados.split(b"\r\n\r\n", 1)
+            if b" 101" not in cab.split(b"\r\n", 1)[0]:
+                raise OSError("a porta respondeu, mas nao e uma TV LG")
+        except Exception:
+            s.close()
+            raise
+        s.settimeout(None)
+        self._s = s
+        self._trava = threading.Lock()
+
+    def _ler(self, n):
+        while len(self._sobra) < n:
+            parte = self._s.recv(65536)
+            if not parte:
+                raise OSError("conexao encerrada")
+            self._sobra += parte
+        saida, self._sobra = self._sobra[:n], self._sobra[n:]
+        return saida
+
+    def _quadro(self, op, dados):
+        n = len(dados)
+        cab = bytes([0x80 | op])
+        if n < 126:
+            cab += bytes([0x80 | n])
+        elif n < 65536:
+            cab += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            cab += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        m = os.urandom(4)
+        corpo = bytes(b ^ m[i & 3] for i, b in enumerate(dados))
+        with self._trava:
+            self._s.sendall(cab + m + corpo)
+
+    def enviar(self, texto):
+        self._quadro(1, texto.encode("utf-8"))
+
+    def ping(self):
+        self._quadro(9, b"ok")
+
+    def receber(self):
+        """Devolve o proximo texto. Levanta OSError quando a conexao cai."""
+        juntos = b""
+        while True:
+            a, b = self._ler(2)
+            op, n = a & 15, b & 127
+            if n == 126:
+                n = struct.unpack(">H", self._ler(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._ler(8))[0]
+            if n > 32 * 1024 * 1024:
+                raise OSError("mensagem grande demais")
+            m = self._ler(4) if b & 128 else None
+            dados = self._ler(n)
+            if m:
+                dados = bytes(x ^ m[i & 3] for i, x in enumerate(dados))
+            if op == 8:
+                raise OSError("conexao encerrada pela TV")
+            if op == 9:
+                self._quadro(10, dados)
+            elif op in (0, 1, 2):
+                juntos += dados
+                if a & 128:
+                    return juntos.decode("utf-8", "replace")
+
+    def fechar(self):
+        try:
+            self._s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._s.close()
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------- Achar a TV
+
+def meu_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 53))
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def procurar_ssdp(espera=3.0):
+    achadas = {}
+    tipo = "urn:lge-com:service:webos-second-screen:1"
+    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+           'MAN: "ssdp:discover"\r\nMX: 2\r\nST: %s\r\n\r\n' % tipo).encode()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        for _ in range(2):
+            s.sendto(msg, ("239.255.255.250", 1900))
+        fim = time.time() + espera
+        while time.time() < fim:
+            s.settimeout(max(0.1, fim - time.time()))
+            dados, origem = s.recvfrom(4096)
+            texto = dados.decode("utf-8", "replace")
+            if "lge-com" not in texto.lower():
+                continue
+            nome = re.search(r"(?im)^DLNADeviceName\.lge\.com:\s*(.+?)\s*$", texto)
+            uid = re.search(r"(?im)^USN:\s*uuid:([0-9a-f-]+)", texto)
+            achadas[origem[0]] = {
+                "ip": origem[0],
+                "nome": urllib.parse.unquote(nome.group(1)) if nome else "TV LG",
+                "uid": uid.group(1).lower() if uid else "",
+            }
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return list(achadas.values())
+
+
+def _testar_ip(ip):
+    for esquema, porta in (("wss", PORTA_WSS), ("ws", PORTA_WS)):
+        try:
+            WebSocket("%s://%s:%d/" % (esquema, ip, porta), 1.0).fechar()
+            return {"ip": ip, "nome": "TV LG", "uid": ""}
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def procurar_tvs():
+    achadas = procurar_ssdp()
+    ip = meu_ip()
+    # So varre redes tipicas de casa; nunca a rede de dados moveis.
+    if not achadas and ip and (ip.startswith("192.168.") or ip.startswith("172.")):
+        if ipaddress.ip_address(ip).is_private:
+            base = ip.rsplit(".", 1)[0]
+            alvos = ["%s.%d" % (base, i) for i in range(1, 255)]
+            with ThreadPoolExecutor(64) as grupo:
+                achadas = [a for a in grupo.map(_testar_ip, [x for x in alvos if x != ip]) if a]
+    return achadas
+
+
+def acordar(macs, ip):
+    """Wake-on-LAN: pede para a TV ligar pela rede."""
+    destinos = ["255.255.255.255"]
+    if ip:
+        destinos += [ip.rsplit(".", 1)[0] + ".255", ip]
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        for _ in range(3):
+            for mac in macs:
+                pacote = b"\xff" * 6 + bytes.fromhex(re.sub("[^0-9a-fA-F]", "", mac)) * 16
+                for d in destinos:
+                    try:
+                        s.sendto(pacote, (d, 9))
+                    except OSError:
+                        pass
+            time.sleep(0.1)
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------- Configuracao
+
+AJUSTES_PADRAO = {
+    "blocos": ["direcional", "acoes", "volume", "atalhos"],
+    "favoritos": None,          # None = escolhe os apps mais comuns sozinho
+    "cor": "areia",
+    "grande": False,
+    "vibrar": True,
+}
+BLOCOS = ("direcional", "acoes", "volume", "atalhos", "midia", "cores", "numeros")
+CORES = ("areia", "azul", "verde", "laranja", "rosa")
+
+
+class Config:
+    def __init__(self):
+        self.trava = threading.RLock()
+        try:
+            with open(ARQ_CONFIG, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = {}
+        if not isinstance(d, dict):
+            d = {}
+        if d.get("ip"):             # formato da versao 1.0, com uma TV so
+            d["id"] = "tv1"
+            d = {"tvs": [d], "ativo": "tv:tv1"}
+        self.tvs = [t for t in d.get("tvs", []) if t.get("ip") and t.get("id")]
+        self.ativo = d.get("ativo")
+        self.lg = d.get("lg") or {}
+        self.ares = d.get("ares") or []
+        self.ajustes = dict(AJUSTES_PADRAO, **(d.get("ajustes") or {}))
+
+    def salvar(self):
+        with self.trava:
+            os.makedirs(PASTA, mode=0o700, exist_ok=True)
+            tmp = ARQ_CONFIG + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"tvs": self.tvs, "ativo": self.ativo, "lg": self.lg,
+                           "ares": self.ares, "ajustes": self.ajustes},
+                          f, ensure_ascii=False, indent=1)
+            os.replace(tmp, ARQ_CONFIG)
+
+    def mudar_ajustes(self, novos):
+        a = dict(self.ajustes)
+        if "blocos" in novos:
+            b = novos["blocos"]
+            if not isinstance(b, list) or len(set(map(str, b))) != len(b) or any(x not in BLOCOS for x in b):
+                raise Falha("Ajuste inválido.")
+            a["blocos"] = b
+        if "favoritos" in novos:
+            f = novos["favoritos"]
+            if f is not None and (not isinstance(f, list) or len(f) > 60 or any(
+                    not isinstance(x, str) or len(x) > 200 for x in f)):
+                raise Falha("Ajuste inválido.")
+            a["favoritos"] = f
+        if "cor" in novos:
+            if novos["cor"] not in CORES:
+                raise Falha("Ajuste inválido.")
+            a["cor"] = novos["cor"]
+        for k in ("grande", "vibrar"):
+            if k in novos:
+                a[k] = bool(novos[k])
+        self.ajustes = a
+        self.salvar()
+
+
+# --------------------------------------------------------------------- TV
+
+class TV:
+    """Uma TV. So a TV escolhida na tela fica conectada."""
+
+    def __init__(self, cfg, salvar):
+        self.cfg = cfg
+        self._salvar = salvar
+        self.situacao = "conectando"   # conectando, autorizar, negado, conectada, desligada
+        self.apps = []
+        self.entradas = []
+        self.volume = None
+        self.mudo = False
+        self.ativa = threading.Event()
+        self.removida = False
+        self._ws = None
+        self._ponteiro = None
+        self._trava_ponteiro = threading.Lock()
+        self._respostas = {}
+        self._assinaturas = {}
+        self._numero = 0
+        self._trava = threading.Lock()
+        self._acordar_laco = threading.Event()
+        threading.Thread(target=self._rodar, daemon=True).start()
+
+    # laco principal -----------------------------------------------------
+    def _rodar(self):
+        falhas = 0
+        while not self.removida:
+            if not self.ativa.is_set():
+                self.ativa.wait()
+                falhas = 0
+                self.situacao = "conectando"
+                continue
+            self._acordar_laco.clear()
+            pausa = 3
+            try:
+                self._conectar()
+                falhas = 0
+                self._escutar()          # fica aqui enquanto conectada
+            except Falha:
+                self.situacao = "negado"
+                pausa = 3600
+            except (OSError, ValueError, KeyError):
+                falhas += 1
+                if self.ativa.is_set():
+                    self.situacao = "desligada"
+                    if falhas % 6 == 2:
+                        self._seguir_tv()
+            finally:
+                self._desligar_conexao()
+            if self.ativa.is_set():
+                self._acordar_laco.wait(pausa)
+
+    def ativar(self):
+        if not self.ativa.is_set():
+            self.situacao = "conectando"
+            self.ativa.set()
+
+    def desativar(self):
+        self.ativa.clear()
+        self._recomecar()
+
+    def remover(self):
+        self.removida = True
+        self.ativa.set()
+        self._recomecar()
+
+    def tentar(self):
+        self.situacao = "conectando"
+        self._recomecar()
+
+    def _recomecar(self):
+        ws = self._ws
+        if ws:
+            ws.fechar()
+        self._acordar_laco.set()
+
+    def _seguir_tv(self):
+        """O roteador pode ter trocado o IP da TV: acha de novo pelo numero dela."""
+        uid = self.cfg.get("uid")
+        if not uid:
+            return
+        for a in procurar_ssdp():
+            if a["uid"] == uid and a["ip"] != self.cfg["ip"]:
+                self.cfg["ip"] = a["ip"]
+                self._salvar()
+                self._acordar_laco.set()
+
+    # conexao ------------------------------------------------------------
+    def _conectar(self):
+        ip, erro = self.cfg["ip"], None
+        for esquema, porta in (("wss", PORTA_WSS), ("ws", PORTA_WS)):
+            try:
+                ws = WebSocket("%s://%s:%d/" % (esquema, ip, porta))
+                break
+            except (OSError, ValueError) as e:
+                erro = e
+        else:
+            raise OSError("sem resposta de %s (%s)" % (ip, erro))
+        self._ws = ws
+        if not self.ativa.is_set():
+            raise OSError("outra TV foi escolhida")
+        pedido = dict(MANIFESTO)
+        if self.cfg.get("chave"):
+            pedido["client-key"] = self.cfg["chave"]
+        ws.enviar(json.dumps({"id": "registro", "type": "register", "payload": pedido}))
+        while True:
+            m = json.loads(ws.receber())
+            p = m.get("payload")
+            p = p if isinstance(p, dict) else {}
+            if m.get("type") == "registered":
+                if p.get("client-key"):
+                    self.cfg["chave"] = p["client-key"]
+                break
+            if m.get("type") == "error":
+                self.cfg.pop("chave", None)
+                raise Falha("A conexão foi recusada na TV.")
+            if p.get("pairingType"):
+                self.situacao = "autorizar"
+        self._salvar()
+
+    def _escutar(self):
+        ws = self._ws
+        self.situacao = "conectada"
+        threading.Thread(target=self._preparar, args=(ws,), daemon=True).start()
+        threading.Thread(target=self._vigiar, args=(ws,), daemon=True).start()
+        while True:
+            try:
+                m = json.loads(ws.receber())
+            except ValueError:
+                continue
+            ident = m.get("id")
+            p = m.get("payload")
+            if ident in self._assinaturas and isinstance(p, dict):
+                self._assinaturas[ident](p)
+            fila = self._respostas.pop(ident, None)
+            if fila:
+                fila["m"] = m
+                fila["ok"].set()
+
+    @staticmethod
+    def _vigiar(ws):
+        try:
+            while True:
+                time.sleep(20)
+                ws.ping()
+        except OSError:
+            pass
+
+    def _desligar_conexao(self):
+        if self._ws:
+            self._ws.fechar()
+        self._ws = None
+        self._fechar_ponteiro()
+        self._assinaturas.clear()
+        for fila in list(self._respostas.values()):
+            fila["ok"].set()
+        self._respostas.clear()
+
+    def pedir(self, uri, dados=None, assinar=None, espera=5):
+        ws = self._ws
+        if not ws or self.situacao not in ("conectada", "desligada"):
+            raise Falha("A TV não está conectada.")
+        with self._trava:
+            self._numero += 1
+            ident = "c%d" % self._numero
+        fila = {"ok": threading.Event(), "m": None}
+        self._respostas[ident] = fila
+        if assinar:
+            self._assinaturas[ident] = assinar
+        try:
+            ws.enviar(json.dumps({
+                "id": ident, "type": "subscribe" if assinar else "request",
+                "uri": "ssap://" + uri, "payload": dados or {}}))
+        except OSError:
+            self._respostas.pop(ident, None)
+            raise Falha("A conexão com a TV caiu. Tentando de novo.")
+        fila["ok"].wait(espera)
+        self._respostas.pop(ident, None)
+        m = fila["m"]
+        if m is None:
+            raise Falha("A TV não respondeu.")
+        p = m.get("payload")
+        p = p if isinstance(p, dict) else {}
+        if m.get("type") == "error" or p.get("returnValue") is False:
+            raise Falha("A TV não aceitou esse comando.")
+        return p
+
+    def _preparar(self, ws):
+        """Logo depois de conectar: apps, entradas, volume e dados da TV."""
+        def tenta(f):
+            if self._ws is ws:
+                try:
+                    f()
+                except (Falha, OSError, KeyError, TypeError, ValueError):
+                    pass
+
+        def apps():
+            lista = self.pedir("com.webos.applicationManager/listLaunchPoints")["launchPoints"]
+            self.apps = [{"id": a["id"], "nome": a.get("title") or a["id"]}
+                         for a in lista if a.get("id")]
+
+        def entradas():
+            lista = self.pedir("tv/getExternalInputList")["devices"]
+            self.entradas = [{"id": e["id"], "nome": e.get("label") or e["id"],
+                              "ligada": bool(e.get("connected"))} for e in lista]
+
+        def rede():
+            p = self.pedir("com.webos.service.connectionmanager/getinfo")
+            macs = [(p.get(k) or {}).get("macAddress") for k in ("wiredInfo", "wifiInfo")]
+            macs = [m for m in macs if m and len(re.sub("[^0-9a-fA-F]", "", m)) == 12]
+            if macs:
+                self.cfg["macs"] = macs
+                self._salvar()
+
+        tenta(lambda: self.pedir("audio/getVolume", assinar=self._ouvir_volume))
+        tenta(lambda: self.pedir("com.webos.service.tvpower/power/getPowerState",
+                                 assinar=self._ouvir_energia))
+        tenta(apps)
+        tenta(entradas)
+        tenta(rede)
+        tenta(self._abrir_ponteiro)
+        if not self.cfg.get("uid"):
+            for a in procurar_ssdp(2):
+                if a["ip"] == self.cfg["ip"]:
+                    self.cfg["uid"] = a["uid"]
+                    if self.cfg.get("nome") == "TV LG":
+                        self.cfg["nome"] = a["nome"]
+                    self._salvar()
+
+    def _ouvir_volume(self, p):
+        v = p.get("volumeStatus") or p
+        if isinstance(v.get("volume"), int):
+            self.volume = v["volume"]
+        self.mudo = bool(v.get("muteStatus", v.get("muted", v.get("mute", False))))
+
+    def _ouvir_energia(self, p):
+        estado = p.get("state")
+        if estado:
+            dorme = estado in ("Suspend", "Active Standby", "Power Off")
+            self.situacao = "desligada" if dorme else "conectada"
+
+    # comandos -----------------------------------------------------------
+    def _abrir_ponteiro(self):
+        with self._trava_ponteiro:
+            if self._ponteiro:
+                return self._ponteiro
+            p = self.pedir("com.webos.service.networkinput/getPointerInputSocket")
+            try:
+                self._ponteiro = WebSocket(p["socketPath"])
+            except (OSError, ValueError, KeyError):
+                raise Falha("A TV não liberou os botões. Tente de novo.")
+            threading.Thread(target=self._drenar, args=(self._ponteiro,), daemon=True).start()
+            return self._ponteiro
+
+    def _drenar(self, ws):
+        """Le o canal dos botoes para responder aos pings e notar quedas."""
+        try:
+            while True:
+                ws.receber()
+        except OSError:
+            pass
+        ws.fechar()
+        if self._ponteiro is ws:
+            self._ponteiro = None
+
+    def _fechar_ponteiro(self):
+        ws, self._ponteiro = self._ponteiro, None
+        if ws:
+            ws.fechar()
+
+    def _entrada(self, texto):
+        for _ in (1, 2):
+            try:
+                self._abrir_ponteiro().enviar(texto + "\n\n")
+                return
+            except OSError:
+                self._fechar_ponteiro()
+        raise Falha("A conexão com a TV caiu. Tentando de novo.")
+
+    def botao(self, nome):
+        if nome not in BOTOES:
+            raise Falha("Botão desconhecido.")
+        self._entrada("type:button\nname:" + nome)
+
+    def mover(self, dx, dy):
+        self._entrada("type:move\ndx:%d\ndy:%d\ndown:0" % (dx, dy))
+
+    def rolar(self, dy):
+        self._entrada("type:scroll\ndx:0\ndy:%d" % dy)
+
+    def clicar(self):
+        self._entrada("type:click")
+
+    def texto(self, t):
+        self.pedir("com.webos.service.ime/insertText", {"text": t, "replace": 0})
+
+    def apagar(self, n):
+        self.pedir("com.webos.service.ime/deleteCharacters", {"count": n})
+
+    def confirmar_texto(self):
+        self.pedir("com.webos.service.ime/sendEnterKey")
+
+    def abrir(self, ident):
+        self.pedir("system.launcher/launch", {"id": ident}, espera=10)
+
+    def trocar_entrada(self, ident):
+        self.pedir("tv/switchInput", {"inputId": ident}, espera=10)
+
+    def energia(self):
+        if self.situacao == "conectada":
+            self.pedir("system/turnOff")
+            return "Desligando a TV"
+        macs = self.cfg.get("macs")
+        if not macs:
+            raise Falha("Ligue a TV pelo botão dela desta vez. Depois eu aprendo a ligar.")
+        acordar(macs, self.cfg["ip"])
+        self._acordar_laco.set()
+        return "Pedi para a TV ligar"
+
+    def estado(self):
+        return {"situacao": self.situacao, "volume": self.volume, "mudo": self.mudo,
+                "apps": self.apps, "entradas": self.entradas}
+
+
+# ------------------------------------------------ Ar-condicionado LG (ThinQ)
+
+# Chave publica do kit oficial da LG (pacote thinqconnect, licenca Apache 2.0).
+LG_CHAVE_PUBLICA = "v6GFvkweNo7DK7yD3ylIZ9w52aKBU0eJ7wLXkSR3"
+LG_URL = os.environ.get("CONTROLE_LG_URL", "https://api-aic.lgthinq.com")
+LG_ERROS = {
+    "1103": "A LG não reconheceu esse token. Confira se copiou inteiro.",
+    "1218": "A LG não reconheceu esse token. Confira se copiou inteiro.",
+    "1302": "A LG não reconheceu esse token. Confira se copiou inteiro.",
+    "1303": "A LG não achou essa conta. Confira se o país da conta é o Brasil.",
+    "1304": "Abra o app ThinQ e aceite os termos novos. Depois tente de novo.",
+    "1305": "O token não tem permissão. Crie outro marcando todas as opções.",
+    "1309": "O token não tem permissão. Crie outro marcando todas as opções.",
+    "1308": "O token não tem permissão. Crie outro marcando todas as opções.",
+    "1306": "A LG limitou os pedidos por enquanto. Espere alguns minutos.",
+    "1307": "A LG não liberou esse acesso para o país da conta.",
+    "1222": "O ar está sem Wi-Fi ou fora da tomada.",
+    "2201": "O ar não aceita essa opção ou temperatura.",
+    "2301": "O controle à distância está desligado no ar.",
+    "2302": "O ar não aceita isso no estado atual.",
+    "2304": "Ligue o ar primeiro.",
+    "2305": "O ar não aceita isso no modo atual.",
+}
+
+
+class ContaLG:
+    """Fala com a API oficial da LG. Precisa de internet."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._perfis = {}
+        self._estados = {}
+        self._lidos = {}
+        self.erro = None
+        self._trava = threading.Lock()
+
+    def _http(self, metodo, caminho, corpo=None, token=None, cliente=None):
+        cab = {
+            "Authorization": "Bearer " + (token or self.cfg.lg.get("token", "")),
+            "x-country": "BR",
+            "x-message-id": base64.urlsafe_b64encode(uuid.uuid4().bytes)[:-2].decode(),
+            "x-client-id": cliente or self.cfg.lg.get("cliente", ""),
+            "x-api-key": LG_CHAVE_PUBLICA,
+            "x-service-phase": "OP",
+            "Accept": "application/json",
+        }
+        dados = None
+        if corpo is not None:
+            dados = json.dumps(corpo).encode()
+            cab["Content-Type"] = "application/json"
+            cab["x-conditional-control"] = "true"
+        req = urllib.request.Request(LG_URL + "/" + caminho, dados, cab, method=metodo)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.loads(r.read() or b"{}").get("response")
+        except urllib.error.HTTPError as e:
+            try:
+                erro = json.loads(e.read()).get("error") or {}
+            except (ValueError, AttributeError):
+                erro = {}
+            cod = str(erro.get("code", e.code))
+            raise Falha(LG_ERROS.get(cod, "A LG recusou o pedido (código %s)." % cod))
+        except (OSError, ValueError):
+            raise Falha("Não consegui falar com a LG. Confira a internet do celular.")
+
+    def conectar(self, token):
+        token = "".join(token.split())
+        if not re.fullmatch(r"[\x21-\x7e]{10,1000}", token):
+            raise Falha("Esse token não parece certo. Copie de novo no site da LG.")
+        cliente = self.cfg.lg.get("cliente") or "thinq-open-" + str(uuid.uuid4())
+        ares = self._listar(token, cliente)
+        if not ares:
+            raise Falha("A conta conectou, mas não tem ar-condicionado LG nela.")
+        self.cfg.lg = {"token": token, "cliente": cliente}
+        nomes = {a["id"]: a["nome"] for a in self.cfg.ares}
+        self.cfg.ares = [dict(a, nome=nomes.get(a["id"], a["nome"])) for a in ares]
+        self._perfis.clear()
+        self.erro = None
+        self.cfg.salvar()
+
+    def _listar(self, token=None, cliente=None):
+        ares = []
+        for d in self._http("GET", "devices", token=token, cliente=cliente) or []:
+            info = d.get("deviceInfo") or {}
+            if info.get("deviceType") == "DEVICE_AIR_CONDITIONER":
+                ares.append({"id": d["deviceId"], "nome": info.get("alias") or "Ar LG",
+                             "modelo": info.get("modelName", "")})
+        return ares
+
+    def sair(self):
+        self.cfg.lg, self.cfg.ares = {}, []
+        self._perfis.clear()
+        self._estados.clear()
+        self.cfg.salvar()
+
+    # leitura ------------------------------------------------------------
+    def _perfil(self, ident):
+        if ident not in self._perfis:
+            p = (self._http("GET", "devices/%s/profile" % ident) or {}).get("property") or {}
+            self._perfis[ident] = p[0] if isinstance(p, list) else p
+        return self._perfis[ident]
+
+    def atualizar(self, ident, idade=60):
+        """Le o estado do ar, no maximo uma vez a cada 'idade' segundos."""
+        with self._trava:
+            if time.time() - self._lidos.get(ident, 0) < idade:
+                return
+            self._lidos[ident] = time.time()
+            try:
+                self._perfil(ident)
+                self._estados[ident] = self._http("GET", "devices/%s/state" % ident) or {}
+                self.erro = None
+            except Falha as e:
+                self.erro = str(e)
+
+    @staticmethod
+    def _escrita(prop):
+        """Valores que o ar aceita, ou None se nao der para mudar."""
+        if isinstance(prop, dict) and "w" in (prop.get("mode") or []):
+            v = prop.get("value")
+            return v.get("w") if isinstance(v, dict) else True
+        return None
+
+    @staticmethod
+    def _temperatura(bloco):
+        if isinstance(bloco.get("temperatureInUnits"), list):
+            for t in bloco["temperatureInUnits"]:
+                if t.get("unit") == "C":
+                    return "temperatureInUnits", t
+        t = bloco.get("temperature")
+        return "temperature", t if isinstance(t, dict) else {}
+
+    def _alvo(self, ident, modo):
+        """Qual campo de temperatura usar no modo atual, e os limites dele."""
+        recurso, perfil = self._temperatura(self._perfis.get(ident) or {})
+        proprio = {"COOL": "coolTargetTemperature", "HEAT": "heatTargetTemperature",
+                   "AUTO": "autoTargetTemperature"}.get(modo)
+        for campo in (proprio, "targetTemperature"):
+            faixa = self._escrita(perfil.get(campo)) if campo else None
+            if faixa:
+                return recurso, campo, faixa if isinstance(faixa, dict) else {}
+        return recurso, None, {}
+
+    def estado(self, ident):
+        p, e = self._perfis.get(ident), self._estados.get(ident)
+        if p is None or e is None:
+            return {"pronto": False, "erro": self.erro}
+        modo = (e.get("airConJobMode") or {}).get("currentJobMode")
+        _, t = self._temperatura(e)
+        _, campo, faixa = self._alvo(ident, modo)
+        alvo = t.get("targetTemperature")
+        if alvo is None and campo:
+            alvo = t.get(campo)
+        fluxo_p, fluxo = p.get("airFlow") or {}, e.get("airFlow") or {}
+        v = "windStrengthDetail" if "windStrengthDetail" in fluxo_p else "windStrength"
+        dir_p, direcao = p.get("windDirection") or {}, e.get("windDirection") or {}
+
+        def chave(bloco_p, bloco, nome):
+            return bool(bloco.get(nome)) if self._escrita(bloco_p.get(nome)) else None
+
+        lista = self._escrita((p.get("airConJobMode") or {}).get("currentJobMode"))
+        ventos = self._escrita(fluxo_p.get(v))
+        return {
+            "pronto": True, "erro": self.erro,
+            "ligado": (e.get("operation") or {}).get("airConOperationMode") == "POWER_ON",
+            "modo": modo, "modos": lista if isinstance(lista, list) else [],
+            "alvo": alvo, "ambiente": t.get("currentTemperature"),
+            "muda_alvo": bool(campo),
+            "min": faixa.get("min", 18), "max": faixa.get("max", 30),
+            "passo": faixa.get("step", 1) or 1,
+            "vento": fluxo.get(v), "ventos": ventos if isinstance(ventos, list) else [],
+            "vertical": chave(dir_p, direcao, "rotateUpDown"),
+            "lados": chave(dir_p, direcao, "rotateLeftRight"),
+            "economia": chave(p.get("powerSave") or {}, e.get("powerSave") or {}, "powerSaveEnabled"),
+        }
+
+    # comandos -----------------------------------------------------------
+    def comandar(self, ident, acao, valor):
+        est = self.estado(ident)
+        if not est["pronto"]:
+            raise Falha(self.erro or "Ainda estou lendo o ar. Tente de novo em instantes.")
+        fluxo = (self._perfis[ident].get("airFlow") or {})
+        v = "windStrengthDetail" if "windStrengthDetail" in fluxo else "windStrength"
+        if acao == "ligado":
+            corpo = {"operation": {"airConOperationMode": "POWER_ON" if valor else "POWER_OFF"}}
+        elif acao == "modo" and valor in est["modos"]:
+            corpo = {"airConJobMode": {"currentJobMode": valor}}
+        elif acao == "vento" and valor in est["ventos"]:
+            corpo = {"airFlow": {v: valor}}
+        elif acao == "vertical" and est["vertical"] is not None:
+            corpo = {"windDirection": {"rotateUpDown": bool(valor)}}
+        elif acao == "lados" and est["lados"] is not None:
+            corpo = {"windDirection": {"rotateLeftRight": bool(valor)}}
+        elif acao == "economia" and est["economia"] is not None:
+            corpo = {"powerSave": {"powerSaveEnabled": bool(valor)}}
+        elif acao == "alvo":
+            if not est["ligado"]:
+                raise Falha("Ligue o ar primeiro.")
+            recurso, campo, _ = self._alvo(ident, est["modo"])
+            if not campo:
+                raise Falha("Este modo não usa temperatura.")
+            if isinstance(valor, bool) or not isinstance(valor, (int, float)) \
+                    or not est["min"] <= valor <= est["max"]:
+                raise Falha("O ar aceita de %g a %g graus." % (est["min"], est["max"]))
+            corpo = {recurso: {campo: valor, "unit": "C"}}
+        else:
+            raise Falha("Este ar não tem essa opção.")
+        self._http("POST", "devices/%s/control" % ident, corpo)
+        # Mostra logo a mudanca e confere com o ar alguns segundos depois.
+        with self._trava:
+            e = self._estados[ident]
+            for bloco, campos in corpo.items():
+                if acao == "alvo":
+                    _, t = self._temperatura(e)
+                    t[campo] = t["targetTemperature"] = valor
+                else:
+                    e.setdefault(bloco, {}).update(campos)
+            self._lidos[ident] = time.time() - 55
+
+
+# ---------------------------------------------------------------- Gerente
+
+class Gerente:
+    """Junta as TVs, o ar e os ajustes."""
+
+    def __init__(self, ip=None):
+        self.cfg = Config()
+        self.lg = ContaLG(self.cfg)
+        self.tvs = {t["id"]: TV(t, self.cfg.salvar) for t in self.cfg.tvs}
+        self.procurando = False
+        self.achadas = []
+        self._visto = 0
+        if ip:
+            self.adicionar(ip)
+        elif not self.tvs:
+            self.procurar(sozinho=True)
+        if not self._existe(self.cfg.ativo):
+            self.cfg.ativo = self._primeiro()
+        self._ativar()
+        threading.Thread(target=self._cuidar_do_ar, daemon=True).start()
+
+    def _ids(self):
+        return ["tv:" + t["id"] for t in self.cfg.tvs] + ["ar:" + a["id"] for a in self.cfg.ares]
+
+    def _existe(self, ident):
+        return ident in self._ids()
+
+    def _primeiro(self):
+        return next(iter(self._ids()), None)
+
+    def _ativar(self):
+        for ident, tv in list(self.tvs.items()):
+            if self.cfg.ativo == "tv:" + ident:
+                tv.ativar()
+            else:
+                tv.desativar()
+
+    def _cuidar_do_ar(self):
+        while True:
+            time.sleep(0.5)
+            tipo, _, ident = (self.cfg.ativo or "").partition(":")
+            if tipo == "ar" and time.time() - self._visto < 5:
+                self.lg.atualizar(ident)
+
+    # aparelhos ----------------------------------------------------------
+    def tv(self):
+        tipo, _, ident = (self.cfg.ativo or "").partition(":")
+        if tipo != "tv" or ident not in self.tvs:
+            raise Falha("Escolha uma TV primeiro.")
+        return self.tvs[ident]
+
+    def ar(self):
+        tipo, _, ident = (self.cfg.ativo or "").partition(":")
+        if tipo != "ar":
+            raise Falha("Escolha um ar-condicionado primeiro.")
+        return ident
+
+    def selecionar(self, ident):
+        if not self._existe(ident):
+            raise Falha("Esse aparelho não está mais na lista.")
+        self.cfg.ativo = ident
+        self.cfg.salvar()
+        self._ativar()
+
+    def procurar(self, sozinho=False):
+        if self.procurando:
+            return
+        self.procurando = True
+
+        def busca():
+            try:
+                self.achadas = procurar_tvs()
+                if sozinho and len(self.achadas) == 1 and not self.cfg.tvs:
+                    self.adicionar(self.achadas[0]["ip"])
+            finally:
+                self.procurando = False
+        threading.Thread(target=busca, daemon=True).start()
+
+    def adicionar(self, ip):
+        try:
+            end = ipaddress.IPv4Address(ip.strip())
+        except ValueError:
+            raise Falha("Esse endereço não parece certo. Exemplo: 192.168.0.50")
+        if not end.is_private:
+            raise Falha("Use o endereço da TV dentro da sua rede, como 192.168.0.50")
+        ip = str(end)
+        achada = next((a for a in self.achadas if a["ip"] == ip), {})
+        cfg = next((t for t in self.cfg.tvs if t["ip"] == ip), None)
+        if cfg is None:
+            cfg = {"id": uuid.uuid4().hex[:8], "ip": ip,
+                   "nome": achada.get("nome") or "TV LG", "uid": achada.get("uid", "")}
+            self.cfg.tvs.append(cfg)
+            self.tvs[cfg["id"]] = TV(cfg, self.cfg.salvar)
+        self.selecionar("tv:" + cfg["id"])
+
+    def renomear(self, ident, nome):
+        nome = " ".join(nome.split())[:40]
+        tipo, _, i = ident.partition(":")
+        for d in (self.cfg.tvs if tipo == "tv" else self.cfg.ares):
+            if d["id"] == i and nome:
+                d["nome"] = nome
+                self.cfg.salvar()
+                return
+        raise Falha("Escreva um nome para o aparelho.")
+
+    def remover(self, ident):
+        tipo, _, i = ident.partition(":")
+        if tipo != "tv" or i not in self.tvs:
+            raise Falha("Esse aparelho não está mais na lista.")
+        self.tvs.pop(i).remover()
+        self.cfg.tvs = [t for t in self.cfg.tvs if t["id"] != i]
+        self._acertar_ativo()
+
+    def conectar_lg(self, token):
+        self.lg.conectar(token)
+        self.selecionar("ar:" + self.cfg.ares[0]["id"])
+
+    def sair_lg(self):
+        self.lg.sair()
+        self._acertar_ativo()
+
+    def _acertar_ativo(self):
+        if not self._existe(self.cfg.ativo):
+            self.cfg.ativo = self._primeiro()
+        self.cfg.salvar()
+        self._ativar()
+
+    def estado(self):
+        self._visto = time.time()
+        ativo = self.cfg.ativo
+        tipo, _, ident = (ativo or "").partition(":")
+        salvos = {t["ip"] for t in self.cfg.tvs}
+        return {
+            "versao": VERSAO, "ativo": ativo, "tipo": tipo,
+            "aparelhos": [{"id": "tv:" + t["id"], "nome": t.get("nome") or "TV LG",
+                           "info": "TV · " + t["ip"]} for t in self.cfg.tvs]
+                         + [{"id": "ar:" + a["id"], "nome": a["nome"],
+                             "info": "Ar-condicionado"} for a in self.cfg.ares],
+            "procurando": self.procurando,
+            "achadas": [a for a in self.achadas if a["ip"] not in salvos],
+            "tv": self.tvs[ident].estado() if tipo == "tv" and ident in self.tvs else None,
+            "ar": self.lg.estado(ident) if tipo == "ar" else None,
+            "lg": bool(self.cfg.lg.get("token")), "ajustes": self.cfg.ajustes,
+        }
+
+
+# ------------------------------------------------------------- Atualizacao
+
+def numero_versao(codigo):
+    m = re.search(r'(?m)^VERSAO = "(\d+(?:\.\d+)*)"', codigo)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def arquivo_instalado():
+    return os.path.expanduser("~/controle-lg.py") if NO_TERMUX else os.path.abspath(__file__)
+
+
+def baixar_atualizacao():
+    try:
+        req = urllib.request.Request(URL_ATUALIZACAO, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read(2 * 1024 * 1024).decode("utf-8")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise Falha("Ainda não há atualização publicada.")
+        raise Falha("O endereço de atualização não respondeu. Tente mais tarde.")
+    except (OSError, ValueError):
+        raise Falha("Não consegui baixar. Confira a internet do celular.")
+
+
+def aplicar_atualizacao(codigo):
+    """Confere a versao nova, guarda a atual e troca. Devolve a mensagem."""
+    nova = numero_versao(codigo)
+    if not nova or "class Gerente" not in codigo:
+        raise Falha("Esse arquivo não é o Controle LG.")
+    if nova == numero_versao('VERSAO = "%s"' % VERSAO):
+        return "Você já está na versão mais nova.", False
+    if nova < numero_versao('VERSAO = "%s"' % VERSAO):
+        raise Falha("Esse arquivo é de uma versão mais antiga.")
+    destino = arquivo_instalado()
+    tmp = destino + ".novo"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(codigo)
+        teste = subprocess.run([sys.executable, tmp, "--testar"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30)
+        if teste.returncode != 0:
+            raise Falha("A versão nova veio com defeito. Mantive a atual.")
+        if os.path.exists(destino):
+            shutil.copyfile(destino, destino + ".anterior")
+        os.replace(tmp, destino)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Falha("Não consegui gravar a versão nova. Mantive a atual.")
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return "Atualizado para a versão %s" % ".".join(map(str, nova)), True
+
+
+def reiniciar():
+    time.sleep(0.7)
+    os.execv(sys.executable, [sys.executable, arquivo_instalado(), "--sem-abrir"])
+
+
+# ----------------------------------------------------------------- Pagina
+
+PAGINA = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#17191c">
+<title>Controle LG</title>
+<link rel="icon" href="/icone.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifesto.json">
+<style>
+:root{--fundo:#17191c;--poco:#0f1113;--tecla:#2a2e33;--tecla2:#3b4149;--linha:#555c66;--txt:#f3f1ec;--txt2:#b4b8be;--verm:#ff6157;--ok:#59c98e;--cor:#f3f1ec;--k:1}
+body[data-cor=azul]{--cor:#8ab8ff}body[data-cor=verde]{--cor:#7fd6a8}body[data-cor=laranja]{--cor:#ffb27a}body[data-cor=rosa]{--cor:#ff9fc0}
+body.grande{--k:1.18}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0}
+body{background:var(--fundo);color:var(--txt);font:16px/1.35 system-ui,Roboto,sans-serif;display:flex;flex-direction:column;max-width:460px;margin:0 auto;user-select:none;-webkit-user-select:none;overscroll-behavior:none}
+button,input{font:inherit;color:inherit}
+button{background:var(--tecla);border:0;border-radius:16px;min-height:calc(50px*var(--k));padding:0 12px;cursor:pointer;touch-action:manipulation;transition:background .12s,transform .08s}
+button:active,button.ap{background:var(--tecla2);transform:scale(.96)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #8ab8ff;outline-offset:2px}
+svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block;flex:none}
+[hidden]{display:none!important}
+header{display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 16px 6px}
+#troca{flex:1;min-width:0;background:none;text-align:left;padding:4px 8px 4px 0;border-radius:10px;min-height:52px}
+#troca b{font-size:17px;font-weight:600;display:flex;align-items:center;gap:4px}
+#troca b span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#troca svg{width:20px;height:20px}
+#sit{font-size:14px;color:var(--txt2);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sit::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--txt2);margin-right:7px}
+.on #sit::before{background:var(--ok)}
+.red{width:52px;height:52px;min-height:52px;border-radius:50%;padding:0;display:grid;place-items:center;flex:none}
+#engrenagem{background:none}
+#energia{color:var(--verm)}
+main{flex:1;overflow-y:auto;padding:4px 16px 10px;display:flex;flex-direction:column}
+main>section{display:flex;flex-direction:column;gap:clamp(8px,1.6dvh,16px);width:100%}
+main>section.meio{margin:auto 0}
+.l{display:grid;gap:10px}.c2{grid-template-columns:1fr 1fr}.c3{grid-template-columns:repeat(3,1fr)}.c4{grid-template-columns:repeat(4,1fr)}
+.r{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:14px;min-height:calc(62px*var(--k));padding:8px 2px}
+.modo{display:flex;background:var(--poco);border-radius:14px;padding:4px;margin:0 auto 10px;width:max-content}
+.modo button{min-height:44px;border-radius:11px;background:none;padding:0 20px;font-size:15px;color:var(--txt2)}
+.modo button[aria-pressed=true]{background:var(--tecla2);color:var(--txt)}
+.disco{position:relative;width:clamp(156px,calc(26dvh*var(--k)),290px);aspect-ratio:1;border-radius:50%;background:var(--tecla);margin:0 auto;overflow:hidden}
+.disco button{position:absolute;background:none;border-radius:0;display:grid;place-items:center;padding:0;min-height:0}
+.disco button:active,.disco button.ap{transform:none;background:var(--tecla2)}
+.dc{left:28%;right:28%;height:29%}.dl{top:28%;bottom:28%;width:29%}
+#u{top:0}#d{bottom:0}#e{left:0}#dd{right:0}
+.disco #ok{left:30%;top:30%;width:40%;height:40%;border-radius:50%;background:var(--cor);color:#17191c;font-weight:700;font-size:20px}
+.disco #ok:active{filter:brightness(.85)}
+#area{height:clamp(156px,calc(26dvh*var(--k)),290px);border-radius:24px;background:var(--tecla);touch-action:none;display:grid;place-items:center;text-align:center;color:var(--txt2);font-size:15px;padding:20px}
+.col{background:var(--tecla);border-radius:28px;display:flex;flex-direction:column;align-items:center;justify-content:space-between;overflow:hidden}
+.col button{width:100%;min-height:calc(52px*var(--k));border-radius:0;display:grid;place-items:center;background:none}
+.col button:active,.col button.ap{background:var(--tecla2);transform:none}
+.col span{font-size:14px;color:var(--txt2);font-variant-numeric:tabular-nums}
+.pilha{display:flex;flex-direction:column;gap:10px}.pilha button{flex:1}
+.at{display:flex;gap:10px;overflow-x:auto;margin:0 -16px;padding:0 16px;scrollbar-width:none}
+.at::-webkit-scrollbar{display:none}
+.at button{flex:none;font-size:15px;padding:0 18px}
+.num button{font-size:24px;min-height:calc(58px*var(--k))}
+.cor button{padding:0;display:grid;place-items:center}
+.cor i{width:60%;height:12px;border-radius:6px;display:block}
+.txt14 button{font-size:14px;padding:0}
+.lista{display:grid;gap:8px}
+.linha{display:flex;gap:8px;align-items:stretch}
+.linha>button:first-child{flex:1;min-width:0}
+.item{text-align:left;padding:8px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:54px;width:100%}
+.item span{min-width:0;overflow-wrap:anywhere}
+.item small{color:var(--txt2);font-size:14px;display:block}
+.item[aria-current]{box-shadow:inset 0 0 0 2px var(--cor)}
+.ic{width:52px;min-height:54px;padding:0;display:grid;place-items:center;flex:none}
+.ic[aria-pressed=true]{color:var(--cor)}.ic[aria-pressed=true] svg{fill:var(--cor)}
+h1{font-size:24px;line-height:1.2;margin:0;font-weight:650}
+h2{font-size:16px;font-weight:600;margin:14px 0 0}
+.topo{display:flex;align-items:center;gap:6px;margin-left:-12px}
+.topo button{background:none}
+input[type=text],input[type=password]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
+p{margin:0}.dica{color:var(--txt2);font-size:15px}
+a{color:#a9caff}
+ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
+.pri{background:var(--cor);color:#17191c;font-weight:600}.pri:active{background:var(--cor);filter:brightness(.85)}
+.chave{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;padding:8px 16px;min-height:54px}
+.chave::after{content:"";width:46px;height:28px;border-radius:14px;flex:none;background:radial-gradient(circle at 14px 50%,var(--txt2) 9.5px,transparent 10px) var(--poco);box-shadow:inset 0 0 0 1px var(--linha)}
+.chave[aria-pressed=true]::after{background:radial-gradient(circle at 32px 50%,#17191c 9.5px,transparent 10px) var(--cor);box-shadow:none}
+.chips{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.chips button{font-size:15px;padding:0 4px}
+.chips button[aria-pressed=true]{background:var(--cor);color:#17191c;font-weight:600}
+.bolas{display:flex;gap:10px}
+.bolas button{width:52px;height:52px;min-height:0;border-radius:50%;padding:0;border:4px solid var(--fundo)}
+.bolas button[aria-pressed=true]{box-shadow:0 0 0 3px var(--txt)}
+.graus{display:flex;align-items:center;justify-content:space-between;padding:6px 0 2px}
+.graus button{width:76px;height:76px;border-radius:50%;padding:0;display:grid;place-items:center}
+.graus button svg{width:32px;height:32px}
+.graus div{text-align:center}
+#alvo{font-size:84px;line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.fraco #alvo{color:var(--txt2)}
+nav{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--tecla);padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
+nav button{background:none;min-height:54px;font-size:13px;color:var(--txt2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:0}
+nav button[aria-current=page]{color:var(--txt);font-weight:600}
+#aviso{position:fixed;left:16px;right:16px;bottom:calc(80px + env(safe-area-inset-bottom));max-width:428px;margin:0 auto;background:var(--txt);color:#17191c;border-radius:14px;padding:13px 16px;opacity:0;transform:translateY(10px);transition:.18s;pointer-events:none;font-size:15px}
+#aviso.v{opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<svg style="display:none" aria-hidden="true">
+<symbol id="i-pw" viewBox="0 0 24 24"><path d="M12 3v9M6.5 7a8 8 0 1 0 11 0"/></symbol>
+<symbol id="i-u" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+<symbol id="i-d" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-e" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+<symbol id="i-r" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+<symbol id="i-mais" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-menos" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+<symbol id="i-volta" viewBox="0 0 24 24"><path d="m8 3-5 5 5 5M3 8h11a6 6 0 0 1 0 12h-3"/></symbol>
+<symbol id="i-casa" viewBox="0 0 24 24"><path d="m4 11 8-7 8 7M6 10v10h12V10"/></symbol>
+<symbol id="i-aj" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+<symbol id="i-mudo" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM17 9.5l5 5M22 9.5l-5 5"/></symbol>
+<symbol id="i-ent" viewBox="0 0 24 24"><path d="M10 5h10v14H10M3 12h11M10 8l4 4-4 4"/></symbol>
+<symbol id="i-ctl" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="4"/><circle cx="12" cy="8" r="2"/><path d="M12 14v3"/></symbol>
+<symbol id="i-num" viewBox="0 0 24 24"><path d="M6 6h.01M12 6h.01M18 6h.01M6 12h.01M12 12h.01M18 12h.01M6 18h.01M12 18h.01M18 18h.01" stroke-width="3.4"/></symbol>
+<symbol id="i-app" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+<symbol id="i-tec" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></symbol>
+<symbol id="i-est" viewBox="0 0 24 24"><path d="m12 4 2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z"/></symbol>
+<symbol id="i-lapis" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18z"/></symbol>
+</svg>
+
+<header>
+<button id="troca" aria-label="Trocar de aparelho"><b><span id="nome">Controle LG</span><svg><use href="#i-d"/></svg></b><span id="sit" role="status">Abrindo</span></button>
+<button id="engrenagem" class="red" aria-label="Ajustes do controle"><svg><use href="#i-aj"/></svg></button>
+<button id="energia" class="red" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button>
+</header>
+
+<main>
+<section id="v-espera" class="meio" hidden>
+<h1 id="cT"></h1><p id="cP" class="dica"></p>
+<button id="cTentar" class="pri">Tentar de novo</button>
+<button data-ir="aparelhos">Escolher outro aparelho</button>
+</section>
+
+<section id="v-controle" class="meio" hidden></section>
+<div id="pecas" hidden>
+<div data-bloco="direcional">
+<div class="modo"><button id="mSetas" aria-pressed="true">Setas</button><button id="mToque" aria-pressed="false">Ponteiro</button></div>
+<div class="disco" id="disco">
+<button id="u" class="dc" data-b="UP" data-rep aria-label="Para cima"><svg><use href="#i-u"/></svg></button>
+<button id="e" class="dl" data-b="LEFT" data-rep aria-label="Para a esquerda"><svg><use href="#i-e"/></svg></button>
+<button id="dd" class="dl" data-b="RIGHT" data-rep aria-label="Para a direita"><svg><use href="#i-r"/></svg></button>
+<button id="d" class="dc" data-b="DOWN" data-rep aria-label="Para baixo"><svg><use href="#i-d"/></svg></button>
+<button id="ok" data-b="ENTER">OK</button>
+</div>
+<div id="area" hidden>Arraste para mover a setinha da TV.<br>Toque para clicar. Dois dedos rolam.</div>
+</div>
+<div data-bloco="acoes" class="l c4">
+<button class="r" data-b="BACK"><svg><use href="#i-volta"/></svg>Voltar</button>
+<button class="r" data-b="HOME"><svg><use href="#i-casa"/></svg>Início</button>
+<button class="r" data-aba="apps"><svg><use href="#i-ent"/></svg>Entradas</button>
+<button class="r" data-b="MENU"><svg><use href="#i-aj"/></svg>Menu</button>
+</div>
+<div data-bloco="volume" class="l c3">
+<div class="col"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-mais"/></svg></button><span id="vol">Volume</span><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-menos"/></svg></button></div>
+<div class="pilha"><button class="r" id="mudo" data-b="MUTE" aria-pressed="false"><svg><use href="#i-mudo"/></svg>Mudo</button><button data-b="EXIT" style="font-size:14px" aria-label="Sair do menu">Sair</button></div>
+<div class="col"><button data-b="CHANNELUP" data-rep aria-label="Próximo canal"><svg><use href="#i-u"/></svg></button><span>Canal</span><button data-b="CHANNELDOWN" data-rep aria-label="Canal anterior"><svg><use href="#i-d"/></svg></button></div>
+</div>
+<div data-bloco="atalhos" class="at" id="atalhos"></div>
+</div>
+
+<section id="v-numeros" class="meio" hidden></section>
+<section id="v-apps" hidden>
+<h2 style="margin-top:4px">Entradas</h2><div id="lEnt" class="lista"></div>
+<h2>Aplicativos</h2><p class="dica">A estrela põe o app nos atalhos da tela principal.</p><div id="lApp" class="lista"></div>
+</section>
+<section id="v-texto" class="meio" hidden>
+<p class="dica">Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.</p>
+<form id="fT" class="lista"><label for="tx" class="dica">Texto para a TV</label><input type="text" id="tx" autocomplete="off" enterkeyhint="send"><button class="pri">Enviar para a TV</button></form>
+<div class="l c2"><button id="apaga">Apagar uma letra</button><button id="conf">Confirmar busca</button></div>
+</section>
+
+<section id="v-ar" class="meio" hidden>
+<div class="graus" id="graus"><button id="arMenos" aria-label="Diminuir temperatura"><svg><use href="#i-menos"/></svg></button><div><p id="alvo" aria-live="polite"></p><p id="amb" class="dica"></p></div><button id="arMais" aria-label="Aumentar temperatura"><svg><use href="#i-mais"/></svg></button></div>
+<p id="arErro" class="dica" style="color:#ff9b94" role="alert"></p>
+<h2 id="hModo">Modo</h2><div id="arModos" class="chips"></div>
+<h2 id="hVento">Vento</h2><div id="arVentos" class="chips"></div>
+<div id="arChaves" class="lista" style="margin-top:6px"></div>
+</section>
+
+<section id="v-aparelhos" hidden>
+<div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Aparelhos</h1></div>
+<div id="lDisp" class="lista"></div>
+<form id="fNome" class="lista" hidden><label for="nn" class="dica">Nome do aparelho</label><input type="text" id="nn" maxlength="40" autocomplete="off"><button class="pri">Salvar nome</button><button type="button" id="tira">Tirar da lista</button></form>
+<button data-ir="adicionar" class="pri">Adicionar TV</button>
+<button data-ir="conta" id="bConta">Adicionar ar-condicionado LG</button>
+</section>
+
+<section id="v-adicionar" hidden>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Adicionar TV</h1></div>
+<p id="pBusca" class="dica" role="status"></p>
+<div id="lAch" class="lista"></div>
+<button id="busca">Procurar de novo</button>
+<form id="cF" class="lista"><label for="ip" class="dica">Não apareceu? Digite o endereço IP, que fica nas configurações de rede da TV.</label>
+<input type="text" id="ip" inputmode="decimal" placeholder="192.168.0.50" autocomplete="off"><button>Usar este endereço</button></form>
+<button data-ir="conta" id="bConta2">Adicionar ar-condicionado LG</button>
+</section>
+
+<section id="v-conta" hidden>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ar-condicionado LG</h1></div>
+<div id="contaNova" class="lista" style="gap:14px">
+<p>O ar já precisa estar no app ThinQ. A LG libera o acesso com um token, que é uma senha só para este controle.</p>
+<ol><li>Abra <a href="https://connect-pat.lgthinq.com" target="_blank" rel="noopener noreferrer">connect-pat.lgthinq.com</a> e escolha o Brasil.</li><li>Entre com a mesma conta LG do app ThinQ.</li><li>Toque em <b>ADD NEW TOKEN</b>, dê um nome e marque as permissões de ver e controlar aparelhos.</li><li>Toque em <b>CREATE TOKEN</b>, copie e cole aqui.</li></ol>
+<form id="fLG" class="lista"><label for="tk" class="dica">Token da LG</label><input type="password" id="tk" autocomplete="off"><button class="pri" id="bLG">Conectar</button></form>
+<p class="dica">O token fica guardado só neste celular. Não mande para ninguém.</p>
+</div>
+<div id="contaOk" class="lista" hidden><p>Sua conta LG está conectada.</p><button id="sairLG">Desconectar a conta LG</button><p class="dica">Para cancelar o acesso de vez, apague também o token no site da LG.</p></div>
+</section>
+
+<section id="v-ajustes" hidden>
+<div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ajustes</h1></div>
+<h2>Tela principal da TV</h2><p class="dica">Ligue o que você quer ver e use as setas para mudar a ordem.</p><div id="lBlocos" class="lista"></div>
+<h2>Atalhos de apps</h2><button id="favAuto" class="chave">Escolher os apps sozinho</button><p class="dica">Para escolher você mesmo, toque nas estrelas da aba Apps.</p>
+<h2>Aparência</h2><div class="bolas" id="cores"></div>
+<button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
+<h2>Atualização</h2><p class="dica" id="pVer"></p><button id="atualiza" class="pri">Atualizar o controle</button>
+<button id="arqB">Atualizar com um arquivo</button><input type="file" id="arq" hidden>
+</section>
+</main>
+
+<nav id="nav" aria-label="Telas do controle" hidden>
+<button data-aba="controle"><svg><use href="#i-ctl"/></svg>Controle</button>
+<button data-aba="numeros"><svg><use href="#i-num"/></svg>Números</button>
+<button data-aba="apps"><svg><use href="#i-app"/></svg>Apps</button>
+<button data-aba="texto"><svg><use href="#i-tec"/></svg>Teclado</button>
+</nav>
+<div id="aviso" role="alert"></div>
+
+<script>
+const $=i=>document.getElementById(i),$$=s=>document.querySelectorAll(s);
+let est=null,aba='controle',folha='',tAv,parado=false,editando='';
+const marcas={};
+const mudou=(k,v)=>{const j=JSON.stringify(v);if(marcas[k]===j)return false;marcas[k]=j;return true};
+function avisa(t){const a=$('aviso');a.textContent=t;a.classList.add('v');clearTimeout(tAv);tAv=setTimeout(()=>a.classList.remove('v'),3600)}
+async function manda(c,d){
+  try{const r=await fetch('/api/'+c,{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify(d||{})});
+    const j=await r.json();if(!r.ok)avisa(j.erro);else if(j.aviso)avisa(j.aviso);return r.ok}
+  catch(e){avisa('O programa parou. Abra o Termux e digite: controle');return false}}
+const vibra=()=>{if(est&&est.ajustes.vibrar)try{navigator.vibrate&&navigator.vibrate(12)}catch(e){}};
+const icone=n=>`<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
+
+const NUM=()=>'<div class="l c3 num">'+['1','2','3','4','5','6','7','8','9','–','0'].map(n=>`<button data-b="${n==='–'?'DASH':n}"${n==='–'?' aria-label="Traço"':''}>${n}</button>`).join('')+'<button data-b="ENTER" style="font-size:18px">OK</button></div>';
+const COR=()=>'<div class="l c4 cor">'+[['RED','vermelho','#ff6157'],['GREEN','verde','#3fb984'],['YELLOW','amarelo','#f3cc3a'],['BLUE','azul','#6fa0f0']].map(c=>`<button data-b="${c[0]}" aria-label="Botão ${c[1]}"><i style="background:${c[2]}"></i></button>`).join('')+'</div>';
+const MID=()=>'<div class="l c4 txt14">'+[['REWIND','Recuar'],['PLAY','Tocar'],['PAUSE','Pausar'],['FASTFORWARD','Avançar']].map(c=>`<button data-b="${c[0]}">${c[1]}</button>`).join('')+'</div>';
+$('v-numeros').innerHTML=NUM()+COR()+MID()+'<div class="l c3 txt14"><button data-b="GUIDE">Guia</button><button data-b="LIST">Canais</button><button data-b="INFO">Info</button></div>';
+for(const[k,f]of[['numeros',NUM],['cores',COR],['midia',MID]]){const d=document.createElement('div');d.dataset.bloco=k;d.innerHTML=f();$('pecas').append(d)}
+const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p]));
+const NOMES={direcional:'Setas e ponteiro',acoes:'Voltar, Início, Entradas e Menu',volume:'Volume, mudo e canal',atalhos:'Atalhos de apps',midia:'Tocar e pausar',cores:'Botões coloridos',numeros:'Números'};
+
+/* botoes da TV: toque simples ou segurar para repetir */
+let seg=null;
+const solta=()=>{if(seg){clearTimeout(seg.t);seg.b.classList.remove('ap');seg=null}};
+document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-b]');if(!b||e.button)return;solta();vibra();
+  const s=seg={b,t:0};b.classList.add('ap');const nome=b.dataset.b;manda('botao',{nome});
+  if('rep' in b.dataset){const vai=async()=>{if(seg!==s)return;const ok=await manda('botao',{nome});if(ok&&seg===s)s.t=setTimeout(vai,130)};s.t=setTimeout(vai,420)}});
+['pointerup','pointercancel','blur'].forEach(n=>window.addEventListener(n,solta));
+document.addEventListener('pointerout',e=>{if(seg&&e.target.closest('[data-b]')===seg.b&&!seg.b.contains(e.relatedTarget))solta()});
+document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-b],#area'))e.preventDefault()});
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+  if(b.dataset.b){if(e.detail===0)manda('botao',{nome:b.dataset.b});return}
+  if('aba' in b.dataset){vibra();aba=b.dataset.aba;folha='';pinta();document.querySelector('main').scrollTop=0}
+  if('ir' in b.dataset)ir(b.dataset.ir)});
+function ir(f){folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
+
+function modo(p){$('disco').hidden=p;$('area').hidden=!p;$('mSetas').setAttribute('aria-pressed',!p);$('mToque').setAttribute('aria-pressed',p)}
+$('mSetas').onclick=()=>modo(false);$('mToque').onclick=()=>modo(true);
+(()=>{const a=$('area'),d=new Map();let ax=0,ay=0,rol=0,andou=0,t0=0,dois=false,ocup=false;
+  async function envia(){if(ocup)return;ocup=true;
+    while(Math.abs(ax)>=1||Math.abs(ay)>=1||Math.abs(rol)>=12){
+      if(Math.abs(rol)>=12){const r=rol;rol=0;if(!await manda('rolar',{dy:Math.sign(r)*Math.max(1,Math.round(Math.abs(r)/12))}))break}
+      const x=Math.round(ax),y=Math.round(ay);
+      if(x||y){ax-=x;ay-=y;if(!await manda('mover',{dx:x,dy:y})){ax=ay=0;break}}
+    }ocup=false}
+  a.addEventListener('pointerdown',e=>{a.setPointerCapture(e.pointerId);if(!d.size){andou=0;t0=Date.now();dois=false}d.set(e.pointerId,[e.clientX,e.clientY]);if(d.size>1)dois=true});
+  a.addEventListener('pointermove',e=>{const p=d.get(e.pointerId);if(!p)return;
+    const x=e.clientX-p[0],y=e.clientY-p[1];d.set(e.pointerId,[e.clientX,e.clientY]);andou+=Math.hypot(x,y);
+    if(dois){rol+=y/d.size}else{const v=1.4+Math.min(2.2,Math.hypot(x,y)/9);ax+=x*v;ay+=y*v}envia()});
+  const fim=e=>{if(!d.delete(e.pointerId)||d.size)return;
+    if(e.type==='pointerup'&&!dois&&andou<8&&Date.now()-t0<350){vibra();manda('clique')}};
+  a.addEventListener('pointerup',fim);a.addEventListener('pointercancel',fim)})();
+
+function bt(txt,fn,sub,cls){const b=document.createElement('button');b.className=cls||'item';const s=document.createElement('span');s.textContent=txt;if(sub){const m=document.createElement('small');m.textContent=sub;s.append(m)}b.append(s);b.onclick=()=>{vibra();fn()};return b}
+function bi(ic,rot,fn,pres){const b=document.createElement('button');b.type='button';b.className='ic';b.innerHTML=icone(ic);b.setAttribute('aria-label',rot);if(pres!==undefined)b.setAttribute('aria-pressed',pres);b.onclick=fn;return b}
+function linha(...x){const d=document.createElement('div');d.className='linha';d.append(...x);return d}
+const ajusta=d=>manda('ajustes',d).then(le);
+
+$('troca').onclick=()=>{vibra();ir(folha==='aparelhos'?'':'aparelhos')};
+$('engrenagem').onclick=()=>{vibra();ir(folha==='ajustes'?'':'ajustes')};
+$('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
+$('cTentar').onclick=()=>manda('tentar').then(le);
+$('busca').onclick=()=>manda('procurar').then(le);
+$('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
+$('fT').onsubmit=async e=>{e.preventDefault();const v=$('tx').value;if(!v){avisa('Escreva algo antes de enviar.');return}if(await manda('texto',{texto:v}))$('tx').value=''};
+$('apaga').onclick=()=>manda('apagar',{n:1});$('conf').onclick=()=>manda('confirmar');
+$('fNome').onsubmit=async e=>{e.preventDefault();if(await manda('renomear',{id:editando,nome:$('nn').value}))editando='';le()};
+$('tira').onclick=async()=>{await manda('remover',{id:editando});editando='';le()};
+$('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
+  $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
+$('sairLG').onclick=()=>manda('lg_sair').then(le);
+$('favAuto').onclick=()=>ajusta({favoritos:est.ajustes.favoritos===null?autoFav().map(a=>a.nome):null});
+$('cGrande').onclick=()=>ajusta({grande:!est.ajustes.grande});$('cVibrar').onclick=()=>ajusta({vibrar:!est.ajustes.vibrar});
+for(const[k,h,n]of[['areia','#f3f1ec','Areia'],['azul','#8ab8ff','Azul'],['verde','#7fd6a8','Verde'],['laranja','#ffb27a','Laranja'],['rosa','#ff9fc0','Rosa']]){const b=document.createElement('button');b.style.background=h;b.dataset.cor=k;b.setAttribute('aria-label','Cor '+n);b.onclick=()=>ajusta({cor:k});$('cores').append(b)}
+$('atualiza').onclick=async()=>{$('atualiza').disabled=true;await manda('atualizar');$('atualiza').disabled=false};
+$('arqB').onclick=()=>$('arq').click();
+$('arq').onchange=async()=>{const f=$('arq').files[0];$('arq').value='';if(f)await manda('atualizar_arquivo',{codigo:await f.text()})};
+
+const FAV=[/netflix/i,/globoplay/i,/youtube$/i,/prime video/i,/disney/i,/^(hbo )?max$/i,/spotify/i];
+const apps=()=>est.tv?est.tv.apps:[];
+const autoFav=()=>FAV.map(f=>apps().find(a=>f.test(a.nome.trim()))).filter(Boolean);
+const favs=()=>est.ajustes.favoritos===null?autoFav():est.ajustes.favoritos.map(n=>apps().find(a=>a.nome===n)).filter(Boolean);
+function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id});
+  if(mudou('apps',[t.apps,t.entradas,est.ajustes.favoritos])){const F=favs().map(a=>a.nome);
+    $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>ajusta({favoritos:tem?F.filter(n=>n!==a.nome):[...F,a.nome]}),tem))}));
+    if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
+    $('lEnt').replaceChildren(bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'})),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
+    $('atalhos').replaceChildren(...favs().map(a=>bt(a.nome,abre(a),'','atalho')))}
+  $('vol').textContent=t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;
+  $('mudo').setAttribute('aria-pressed',!!t.mudo);$('mudo').style.color=t.mudo?'var(--verm)':''}
+function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
+  if(mudou('blocos',a.blocos)){$('pecas').append(...Object.values(PECAS));$('v-controle').append(...a.blocos.map(b=>PECAS[b]));
+    const L=[...a.blocos,...Object.keys(NOMES).filter(b=>!a.blocos.includes(b))];
+    $('lBlocos').replaceChildren(...L.map(b=>{const i=a.blocos.indexOf(b),on=i>=0,c=bt(NOMES[b],()=>ajusta({blocos:on?a.blocos.filter(x=>x!==b):[...a.blocos,b]}),'','chave');c.setAttribute('aria-pressed',on);
+      const move=d=>()=>{const n=[...a.blocos];n.splice(i,1);n.splice(i+d,0,b);ajusta({blocos:n})};
+      const s=bi('u','Subir: '+NOMES[b],move(-1)),k=bi('d','Descer: '+NOMES[b],move(1));s.disabled=!on||i===0;k.disabled=!on||i===a.blocos.length-1;return linha(c,s,k)}))}
+  $('favAuto').setAttribute('aria-pressed',a.favoritos===null);$('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
+  $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.'}
+function pintaLista(){
+  if(mudou('disp',[est.aparelhos,est.ativo]))$('lDisp').replaceChildren(...est.aparelhos.map(d=>{const b=bt(d.nome,async()=>{await manda('selecionar',{id:d.id});aba='controle';folha='';le()},d.info);if(d.id===est.ativo)b.setAttribute('aria-current','true');
+    return linha(b,bi('lapis','Renomear ou tirar: '+d.nome,()=>{editando=d.id;$('nn').value=d.nome;$('tira').hidden=!d.id.startsWith('tv:');pinta();$('nn').focus()}))}));
+  $('fNome').hidden=!editando;$('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
+  if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},a.ip)));
+  $('busca').disabled=est.procurando;
+  $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 20 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN.';
+  $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg}
+
+/* ar-condicionado */
+const MODOS={COOL:'Frio',HEAT:'Quente',FAN:'Ventilar',AIR_DRY:'Secar',AUTO:'Automático',AIR_CLEAN:'Purificar',ENERGY_SAVING:'Econômico',AROMA:'Aroma'};
+const VENTOS={SLOW:'Silencioso',LOW:'Baixo',LOW_MID:'Baixo a médio',MID:'Médio',MID_HIGH:'Médio a alto',HIGH:'Alto',POWER:'Turbo',AUTO:'Automático',NATURE:'Natural'};
+let alvoLocal=null,tAlvo;
+async function ar(acao,valor){const ok=await manda('ar',{acao,valor});await le();return ok}
+function gira(d){const a=est.ar;if(!a.ligado){avisa('Ligue o ar primeiro.');return}vibra();
+  const v=(alvoLocal??a.alvo??24)+d*a.passo;if(v<a.min||v>a.max){avisa(`O ar aceita de ${a.min} a ${a.max} graus.`);return}
+  alvoLocal=v;pintaAr();clearTimeout(tAlvo);tAlvo=setTimeout(async()=>{const x=alvoLocal;await manda('ar',{acao:'alvo',valor:x});if(alvoLocal===x)alvoLocal=null;le()},700)}
+$('arMenos').onclick=()=>gira(-1);$('arMais').onclick=()=>gira(1);
+function chips(el,vals,nomes,atual,acao){if(mudou(el,[vals,atual]))$(el).replaceChildren(...vals.map(v=>{const b=document.createElement('button');b.textContent=nomes[v]||v.toLowerCase().replace(/_/g,' ');b.setAttribute('aria-pressed',v===atual);b.onclick=()=>{vibra();ar(acao,v)};return b}))}
+function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
+  $('v-ar').classList.toggle('fraco',!a.ligado);
+  const t=alvoLocal??a.alvo;$('alvo').textContent=t==null?'–':g(t);
+  $('amb').textContent=a.ambiente==null?'':'Ambiente '+g(a.ambiente);
+  $('arMenos').disabled=$('arMais').disabled=a.ligado&&!a.muda_alvo;
+  $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
+  chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
+  if(mudou('chAr',[a.vertical,a.lados,a.economia]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia']].filter(c=>a[c[0]]!==null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
+
+const TX={
+ conectando:['Conectando','Falando com a TV.'],
+ autorizar:['Autorize na TV','Apareceu um pedido de conexão na tela da TV. Aceite usando o controle dela. Isso só acontece na primeira vez.'],
+ negado:['A TV recusou a conexão','Toque em “Tentar de novo” e aceite o pedido que aparecer na tela da TV.'],
+ desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
+ ar:['Lendo o ar-condicionado','Falando com a LG.'],arErro:['Não consegui falar com o ar','']};
+function mostra(v){['espera','controle','numeros','apps','texto','ar','aparelhos','adicionar','conta','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+function pinta(){if(!est||parado)return;
+  const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto;
+  const d=est.aparelhos.find(x=>x.id===est.ativo);
+  $('nome').textContent=d?d.nome:'Controle LG';
+  document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
+  $('sit').textContent=est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
+  $('energia').hidden=!(s==='conectada'||s==='desligada'||arOk);$('engrenagem').hidden=false;
+  pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();
+  let v=folha;
+  if(!v&&!est.ativo)v='adicionar';
+  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=TX[k]||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
+  $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
+async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
+    est=n;if(parado){parado=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
+  catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent='O programa parou';$('cP').textContent='Abra o Termux, digite controle e toque em Enter.';
+    $('nav').hidden=$('energia').hidden=$('engrenagem').hidden=$('cTentar').hidden=true;$('v-espera').querySelector('[data-ir]').hidden=true;mostra('espera')}}
+let tm;(async function laco(){clearTimeout(tm);if(!document.hidden)await le();tm=setTimeout(laco,1000)})();
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)le()});
+</script>
+</body>
+</html>
+"""
+
+ICONE = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+         '<rect width="128" height="128" rx="28" fill="#17191c"/>'
+         '<rect x="42" y="16" width="44" height="96" rx="20" fill="#383d44"/>'
+         '<circle cx="64" cy="58" r="14" fill="#f3f1ec"/>'
+         '<circle cx="64" cy="31" r="5" fill="#ff6157"/></svg>')
+
+WEBMANIFESTO = json.dumps({
+    "name": "Controle LG", "short_name": "Controle LG", "start_url": "/",
+    "display": "standalone", "background_color": "#17191c", "theme_color": "#17191c",
+    "icons": [{"src": "/icone.svg", "sizes": "any", "type": "image/svg+xml"}],
+})
+
+
+# --------------------------------------------------------------- Servidor
+
+def numero(d, chave, limite):
+    v = d.get(chave, 0)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        raise Falha("Pedido inválido.")
+    return int(max(-limite, min(limite, v)))
+
+
+def texto_de(d, chave):
+    v = d.get(chave)
+    if not isinstance(v, str) or not v or len(v) > 2000:
+        raise Falha("Pedido inválido.")
+    return v
+
+
+class Servidor(ThreadingHTTPServer):
+    daemon_threads = True
+    gerente = None
+
+
+class Pedido(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def log_message(self, *a):
+        pass
+
+    def _responder(self, codigo, corpo, tipo="application/json; charset=utf-8"):
+        dados = corpo.encode("utf-8") if isinstance(corpo, str) else json.dumps(corpo).encode()
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(dados)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(dados)
+
+    def _de_casa(self):
+        """So aceita a propria pagina, para nenhum site mandar comandos a TV."""
+        porta = self.server.server_address[1]
+        return self.headers.get("Host") in ("127.0.0.1:%d" % porta, "localhost:%d" % porta)
+
+    def do_GET(self):
+        if not self._de_casa():
+            return self._responder(403, {"erro": "Acesso negado."})
+        rota = self.path.split("?")[0]
+        if rota == "/":
+            self._responder(200, PAGINA, "text/html; charset=utf-8")
+        elif rota == "/icone.svg":
+            self._responder(200, ICONE, "image/svg+xml")
+        elif rota == "/manifesto.json":
+            self._responder(200, WEBMANIFESTO, "application/manifest+json")
+        elif rota == "/api/estado":
+            self._responder(200, self.server.gerente.estado())
+        else:
+            self._responder(404, {"erro": "Não encontrado."})
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > 2 * 1024 * 1024 or not self._de_casa() or self.headers.get("X-Controle") != "1":
+            self.close_connection = True
+            return self._responder(403, {"erro": "Acesso negado."})
+        bruto = self.rfile.read(n)
+        g, aviso = self.server.gerente, None
+        try:
+            d = json.loads(bruto or b"{}")
+            if not isinstance(d, dict):
+                raise Falha("Pedido inválido.")
+            c = self.path[5:] if self.path.startswith("/api/") else ""
+            if c == "botao":
+                g.tv().botao(d.get("nome"))
+            elif c == "mover":
+                g.tv().mover(numero(d, "dx", 2000), numero(d, "dy", 2000))
+            elif c == "rolar":
+                g.tv().rolar(numero(d, "dy", 100))
+            elif c == "clique":
+                g.tv().clicar()
+            elif c == "app":
+                g.tv().abrir(texto_de(d, "id"))
+            elif c == "entrada":
+                g.tv().trocar_entrada(texto_de(d, "id"))
+            elif c == "texto":
+                g.tv().texto(texto_de(d, "texto"))
+            elif c == "apagar":
+                g.tv().apagar(max(1, numero(d, "n", 100)))
+            elif c == "confirmar":
+                g.tv().confirmar_texto()
+            elif c == "energia":
+                aviso = g.tv().energia()
+            elif c == "tentar":
+                if (g.cfg.ativo or "").startswith("ar:"):
+                    g.lg.atualizar(g.ar(), 5)
+                else:
+                    g.tv().tentar()
+            elif c == "ar":
+                g.lg.comandar(g.ar(), d.get("acao"), d.get("valor"))
+            elif c == "lg_conectar":
+                g.conectar_lg(texto_de(d, "token"))
+            elif c == "lg_sair":
+                g.sair_lg()
+            elif c == "procurar":
+                g.procurar()
+            elif c == "adicionar":
+                g.adicionar(texto_de(d, "ip"))
+            elif c == "selecionar":
+                g.selecionar(texto_de(d, "id"))
+            elif c == "renomear":
+                g.renomear(texto_de(d, "id"), str(d.get("nome") or ""))
+            elif c == "remover":
+                g.remover(texto_de(d, "id"))
+            elif c == "ajustes":
+                g.cfg.mudar_ajustes(d)
+            elif c in ("atualizar", "atualizar_arquivo"):
+                codigo = baixar_atualizacao() if c == "atualizar" else str(d.get("codigo") or "")
+                aviso, trocou = aplicar_atualizacao(codigo)
+                if trocou:
+                    threading.Thread(target=reiniciar, daemon=True).start()
+            elif c == "sair":
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+            else:
+                return self._responder(404, {"erro": "Comando desconhecido."})
+        except Falha as e:
+            return self._responder(409, {"erro": str(e)})
+        except ValueError:
+            return self._responder(400, {"erro": "Pedido inválido."})
+        self._responder(200, {"ok": True, "aviso": aviso})
+
+
+# ------------------------------------------------------------------ Termux
+
+def instalar_no_termux():
+    """Guarda o programa na pasta do Termux e cria o comando curto 'controle'."""
+    casa, eu = arquivo_instalado(), os.path.abspath(__file__)
+    atalho = os.path.join(os.environ["PREFIX"], "bin", "controle")
+    try:
+        if eu != casa:
+            try:
+                with open(casa, encoding="utf-8") as f:
+                    instalada = numero_versao(f.read())
+            except OSError:
+                instalada = None
+            if instalada and instalada > numero_versao('VERSAO = "%s"' % VERSAO):
+                # Um download antigo nunca desfaz uma atualizacao.
+                os.execv(sys.executable, [sys.executable, casa] + sys.argv[1:])
+            shutil.copyfile(eu, casa)
+        with open(atalho, "w") as f:
+            f.write('#!%s/bin/sh\nexec python "$HOME/controle-lg.py" "$@"\n' % os.environ["PREFIX"])
+        os.chmod(atalho, 0o755)
+        return True
+    except OSError:
+        return False
+
+
+def rodar_comando(*cmd):
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def abrir_pagina(url):
+    if NO_TERMUX:
+        rodar_comando("termux-open-url", url)
+    elif not os.environ.get("CONTROLE_SEM_NAVEGADOR"):
+        import webbrowser
+        webbrowser.open(url)
+
+
+def ja_aberto(url):
+    """True se este programa ja esta rodando. Fecha uma versao diferente."""
+    try:
+        with urllib.request.urlopen(url + "api/estado", timeout=2) as r:
+            versao = json.load(r)["versao"]
+    except Exception:
+        return False
+    if versao == VERSAO:
+        return True
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            url + "api/sair", b"{}", {"X-Controle": "1"}), timeout=2).close()
+    except OSError:
+        pass
+    time.sleep(1)
+    return False
+
+
+def main():
+    args = sys.argv[1:]
+    if "--testar" in args:
+        return
+    if "--voltar" in args:
+        destino = arquivo_instalado()
+        if not os.path.exists(destino + ".anterior"):
+            sys.exit("Nao ha versao anterior guardada.")
+        os.replace(destino + ".anterior", destino)
+        os.execv(sys.executable, [sys.executable, destino])
+    if "--esquecer" in args:
+        try:
+            os.remove(ARQ_CONFIG)
+        except OSError:
+            pass
+        print("Tudo apagado.")
+    ip = next((a for a in args if re.fullmatch(r"\d+(\.\d+){3}", a)), None)
+    url = "http://127.0.0.1:%d/" % PORTA
+    comando = instalar_no_termux() if NO_TERMUX else False
+    if ja_aberto(url):
+        print("O controle ja esta aberto em " + url)
+        return abrir_pagina(url)
+    try:
+        servidor = Servidor(("127.0.0.1", PORTA), Pedido)
+    except OSError:
+        sys.exit("A porta %d esta ocupada por outro programa." % PORTA)
+    try:
+        servidor.gerente = Gerente(ip)
+    except Falha as e:
+        sys.exit(str(e))
+    print("\n  Controle LG aberto em  %s\n" % url)
+    print("  Deixe esta janela aberta enquanto usa o controle.")
+    print("  Para fechar: Ctrl+C")
+    if comando:
+        print("  Da proxima vez, digite so:  controle\n")
+    if NO_TERMUX:
+        rodar_comando("termux-wake-lock")
+    if "--sem-abrir" not in args:
+        abrir_pagina(url)
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  Controle fechado.")
+    finally:
+        if NO_TERMUX:
+            rodar_comando("termux-wake-unlock")
+
+
+if __name__ == "__main__":
+    main()
