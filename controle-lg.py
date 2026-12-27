@@ -38,7 +38,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.2"
+VERSAO = "1.3"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -110,6 +110,16 @@ MANIFESTO = {
         },
     },
 }
+
+
+def manifesto(assinado=True):
+    """As TVs atualizadas recusam a assinatura antiga; ai vai sem ela."""
+    if assinado:
+        return dict(MANIFESTO)
+    m = MANIFESTO["manifest"]
+    return dict(MANIFESTO, manifest={
+        "appVersion": m["appVersion"], "manifestVersion": m["manifestVersion"],
+        "permissions": sorted(set(m["permissions"]) | set(m["signed"]["permissions"]))})
 
 
 class Falha(Exception):
@@ -395,6 +405,7 @@ class TV:
         self.cfg = cfg
         self._salvar = salvar
         self.situacao = "conectando"   # conectando, autorizar, negado, conectada, desligada
+        self.motivo = ""               # o que a TV respondeu ao recusar
         self.apps = []
         self.entradas = []
         self.volume = None
@@ -455,6 +466,8 @@ class TV:
         self._recomecar()
 
     def tentar(self):
+        if self.motivo:                # autorizacao antiga nao vale mais: pede outra
+            self.cfg.pop("chave", None)
         self.situacao = "conectando"
         self._recomecar()
 
@@ -489,10 +502,9 @@ class TV:
         self._ws = ws
         if not self.ativa.is_set():
             raise OSError("outra TV foi escolhida")
-        pedido = dict(MANIFESTO)
-        if self.cfg.get("chave"):
-            pedido["client-key"] = self.cfg["chave"]
-        ws.enviar(json.dumps({"id": "registro", "type": "register", "payload": pedido}))
+        assinado = not self.cfg.get("sem_assinatura")
+        self._registrar(ws, assinado)
+        trocou, mostrou = False, False
         while True:
             m = json.loads(ws.receber())
             p = m.get("payload")
@@ -500,15 +512,31 @@ class TV:
             if m.get("type") == "registered":
                 if p.get("client-key"):
                     self.cfg["chave"] = p["client-key"]
+                self.cfg["sem_assinatura"] = not assinado
+                self.motivo = ""
                 break
             if m.get("type") == "error":
-                self.cfg.pop("chave", None)
+                self.motivo = str(m.get("error") or "")[:200]
+                if not mostrou and not trocou:
+                    trocou, assinado = True, not assinado
+                    self._registrar(ws, assinado)
+                    continue
+                if self.cfg.get("chave"):
+                    # TV ja autorizada pode recusar enquanto esta ligando.
+                    raise OSError("a TV ainda nao aceitou: " + self.motivo)
                 raise Falha("A conexão foi recusada na TV.")
             if p.get("pairingType"):
                 if self.cfg.get("chave") and self._outra_tv():
                     raise OSError("outra TV esta usando esse IP")
+                mostrou = True
                 self.situacao = "autorizar"
         self._salvar()
+
+    def _registrar(self, ws, assinado):
+        pedido = manifesto(assinado)
+        if self.cfg.get("chave"):
+            pedido["client-key"] = self.cfg["chave"]
+        ws.enviar(json.dumps({"id": "registro", "type": "register", "payload": pedido}))
 
     def _outra_tv(self):
         """Em outra casa, uma TV diferente pode ter o mesmo endereco IP."""
@@ -716,7 +744,7 @@ class TV:
         return "Pedi para a TV ligar"
 
     def estado(self):
-        return {"situacao": self.situacao, "volume": self.volume, "mudo": self.mudo,
+        return {"situacao": self.situacao, "motivo": self.motivo, "volume": self.volume, "mudo": self.mudo,
                 "apps": self.apps, "entradas": self.entradas}
 
 
@@ -1789,6 +1817,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <section id="v-adicionar" hidden>
 <div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Adicionar TV</h1></div>
 <p id="pBusca" class="dica" role="status"></p>
+<button id="bAut" class="pri" hidden></button>
 <div id="lAch" class="lista"></div>
 <button id="busca">Procurar de novo</button>
 <form id="cF" class="lista"><label for="ip" class="dica">Não apareceu? Digite o endereço IP, que fica nas configurações de rede da TV.</label>
@@ -1896,6 +1925,7 @@ $('troca').onclick=()=>{vibra();ir(folha==='aparelhos'?'':'aparelhos')};
 $('engrenagem').onclick=()=>{vibra();ir(folha==='ajustes'?'':'ajustes')};
 $('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
 $('cTentar').onclick=()=>manda('tentar').then(le);
+$('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
 $('busca').onclick=()=>manda('procurar').then(le);
 $('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
 $('fT').onsubmit=async e=>{e.preventDefault();const v=$('tx').value;if(!v){avisa('Escreva algo antes de enviar.');return}if(await manda('texto',{texto:v}))$('tx').value=''};
@@ -1947,6 +1977,7 @@ function pintaLista(){
     $('lDisp').replaceChildren(...nos)}
   $('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
   if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},a.ip)));
+  const falta=est.tv&&est.tv.situacao==='negado';$('bAut').hidden=!falta;if(falta)$('bAut').textContent='Autorizar '+est.aparelhos.find(x=>x.id===est.ativo).nome;
   $('busca').disabled=est.procurando;
   $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 20 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN.';
   $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg}
@@ -1993,6 +2024,7 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
   if(mudou('chAr',[a.vertical,a.lados,a.economia]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia']].filter(c=>a[c[0]]!==null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
 
+const recusa=m=>/too many/i.test(m)?'A TV bloqueou novos pedidos por enquanto. Tire a TV da tomada por 1 minuto, ligue e toque em “Tentar de novo”.':TX.negado[1]+(m?' Resposta da TV: '+m:'');
 const TX={
  conectando:['Conectando','Falando com a TV.'],
  autorizar:['Autorize na TV','Apareceu um pedido de conexão na tela da TV. Aceite usando o controle dela. Isso só acontece na primeira vez.'],
@@ -2011,7 +2043,7 @@ function pinta(){if(!est||parado)return;
   pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();
   let v=folha;
   if(!v&&!est.ativo)v='adicionar';
-  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=TX[k]||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=TX[k]||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
   $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
