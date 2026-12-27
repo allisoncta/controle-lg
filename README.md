@@ -20,7 +20,7 @@ Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atual
 - Várias TVs, Roku e ares, separados por cômodo e por casa.
 - Tela inicial com microfone que vale para qualquer aparelho.
 - Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
-- Horário para o ar LG ligar ou desligar, gravado no próprio ar, quando o modelo aceita.
+- Horário para o ar ligar ou desligar. No LG fica gravado no próprio ar, quando o modelo aceita. No Hisense quem manda é o celular, com o Termux aberto.
 - Painéis que passam para o lado: volume e mídia, canal, apps.
 - Ordem, atalhos e cores ajustáveis na própria tela.
 

@@ -41,7 +41,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.9"
+VERSAO = "1.10"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -1036,11 +1036,30 @@ def juntar_ares(cfg, marca, novos):
     prontos = []
     for a in novos:
         a = dict(a, casa=cfg.casa)
-        a.update({k: v for k, v in antes.get(a["id"], {}).items() if k in ("nome", "comodo", "casa")})
+        a.update({k: v for k, v in antes.get(a["id"], {}).items() if k in ("nome", "comodo", "casa", "horarios")})
         if marca:
             a["marca"] = marca
         prontos.append(a)
     cfg.ares = [a for a in cfg.ares if a.get("marca", "") != marca] + prontos
+
+
+def acertar_hora(em, relogio, agora):
+    """Confere o pedido e devolve (daqui a quantos minutos, minutos do dia)."""
+    for v, teto in ((em, 24 * 60), (relogio, 24 * 60 - 1), (agora, 24 * 60 - 1)):
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= teto):
+            raise Falha("Esse horário não vale. Escolha até 24 horas.")
+    if em is None and relogio is None:
+        raise Falha("Diga o horário, como: 23:30.")
+    if agora is None:
+        t = time.localtime()
+        agora = t.tm_hour * 60 + t.tm_min
+    if em is None:
+        em = (relogio - agora) % (24 * 60)
+    else:
+        relogio = (agora + em) % (24 * 60)
+    if em < 1:
+        raise Falha("Esse horário é agora. Escolha um mais tarde.")
+    return em, relogio
 
 
 class ContaLG:
@@ -1248,21 +1267,8 @@ class ContaLG:
         campos = self._campos_hora(ident, acao)
         if not campos:
             raise Falha("Este ar não aceita horário por aqui. Use o app ThinQ.")
-        for v, teto in ((em, 24 * 60), (relogio, 24 * 60 - 1), (agora, 24 * 60 - 1)):
-            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= teto):
-                raise Falha("Esse horário não vale. Escolha até 24 horas.")
-        if em is None and relogio is None:
-            raise Falha("Diga o horário, como: 23:30.")
-        if agora is None:
-            t = time.localtime()
-            agora = t.tm_hour * 60 + t.tm_min
         quer = "relogio" if em is None else "relativo"
-        if em is None:
-            em = (relogio - agora) % (24 * 60)
-        else:
-            relogio = (agora + em) % (24 * 60)
-        if em < 1:
-            raise Falha("Esse horário é agora. Escolha um mais tarde.")
+        em, relogio = acertar_hora(em, relogio, agora)
         tipo, bloco, fim = next((c for c in campos if c[0] == quer), campos[0])
         h, m = divmod(em if tipo == "relativo" else relogio, 60)
         corpo = {self._campo(tipo, "Hour", fim): h}
@@ -1396,6 +1402,7 @@ HS_CHAVE = int(os.environ.get("CONTROLE_HS_CHAVE") or (
     "9fc91e9ef3668215c36b2860c6c87a032c4ae247a12699449e65ff89809f36815792719c2ea15661c720073ddfc9bbf1"
     "df40bfd08814d7df342fc42c500bf97ac66637cba09db4602d1c4a46591040bc5002264c65d293031ebae587e54f760c"
     "1c9bc4144f1cd97160a311f348c73807"), 16)
+DESPERTAR = float(os.environ.get("CONTROLE_DESPERTAR", 5))
 HS_MODOS = {"0": "FAN", "1": "HEAT", "2": "COOL", "3": "AIR_DRY", "4": "AUTO"}
 HS_VENTOS = {"0": "AUTO", "5": "LOW", "6": "LOW_MID", "7": "MID", "8": "MID_HIGH", "9": "HIGH"}
 HS_CHAVES = {"vertical": "t_up_down", "lados": "t_left_right", "economia": "t_eco",
@@ -1420,6 +1427,8 @@ class ContaHisense:
         self._lido = 0
         self._trava = threading.Lock()
         self._trava_token = threading.RLock()
+        self._recados = {}      # ar -> o que aconteceu com o ultimo horario
+        threading.Thread(target=self._despertar, daemon=True).start()
 
     # login --------------------------------------------------------------
     def conectar(self, email, senha):
@@ -1629,6 +1638,7 @@ class ContaHisense:
         if e is None:
             return {"pronto": False, "erro": erro}
         val = self._valores.get((a.get("tipo"), a.get("recurso"))) or {}
+        m = a.get("horarios") or {}
 
         def opcoes(chave, nomes):
             aceitos = set(val.get(chave, "").split(",")) & set(nomes)
@@ -1658,7 +1668,9 @@ class ContaHisense:
             "muda_alvo": modo != "FAN" and alvo is not None,
             "min": minimo, "max": maximo, "passo": 1,
             "vento": HS_VENTOS.get(e.get("t_fan_speed")), "ventos": opcoes("t_fan_speed", HS_VENTOS),
-            "horarios": {}, **{n: chave(n) for n in HS_CHAVES},
+            "horarios": {k: {"fim": int(m[k])} if m.get(k) else None for k in ("ligar", "desligar")},
+            "pelo_celular": True, "recado": self._recados.get(ident, ""),
+            **{n: chave(n) for n in HS_CHAVES},
         }
 
     # comandos -----------------------------------------------------------
@@ -1695,10 +1707,52 @@ class ContaHisense:
             self._estados[ident].update(muda)
             self._lido = time.time() - 55
 
-    def marcar(self, *_, **__):
-        raise Falha("No ar Hisense não dá para marcar horário por aqui. Use o app ConnectLife.")
+    # horarios -----------------------------------------------------------
+    # O Hisense nao guarda horario por este acesso: quem manda na hora e este programa.
+    ATRASO = 15 * 60            # depois disso o horario perdido nao vale mais
 
-    desmarcar = marcar
+    def marcar(self, ident, acao, em=None, relogio=None, agora=None):
+        em, relogio = acertar_hora(em, relogio, agora)
+        a = self._ar(ident)
+        a["horarios"] = dict(a.get("horarios") or {}, **{acao: time.time() // 60 * 60 + em * 60})
+        self._recados.pop(ident, None)
+        self.cfg.salvar()
+        return relogio
+
+    def desmarcar(self, ident, acao):
+        a = self._ar(ident)
+        a["horarios"] = {k: v for k, v in (a.get("horarios") or {}).items() if k != acao}
+        self._recados.pop(ident, None)
+        self.cfg.salvar()
+
+    def _despertar(self):
+        while True:
+            time.sleep(DESPERTAR)
+            for a in list(self.cfg.ares):
+                if a.get("marca") != "hisense":
+                    continue
+                for acao, hora in sorted((a.get("horarios") or {}).items(), key=lambda x: x[1]):
+                    if time.time() >= hora:
+                        try:
+                            self._cumprir(a, acao, hora)
+                        except Exception:       # um erro aqui nao pode parar os proximos
+                            pass
+
+    def _cumprir(self, a, acao, hora):
+        ident, verbo = a["id"], "ligar" if acao == "ligar" else "desligar"
+        quando = time.strftime("%H:%M", time.localtime(hora))
+        if time.time() - hora > self.ATRASO:
+            recado = "Não deu para %s às %s. O celular estava sem internet ou com o Termux fechado." % (verbo, quando)
+        else:
+            self._http("POST", "/device/pu/property/set",      # se falhar, tenta de novo em segundos
+                       {"puid": a["puid"], "properties": {"t_power": "1" if acao == "ligar" else "0"}})
+            recado = "Pedi para %s às %s." % (verbo, quando)
+            with self._trava:
+                self._estados.get(ident, {})["t_power"] = "1" if acao == "ligar" else "0"
+                self._lido = time.time() - 55
+        if (a.get("horarios") or {}).get(acao) == hora:     # pode ter sido remarcado enquanto isso
+            self.desmarcar(ident, acao)
+        self._recados[ident] = recado
 
 
 # ---------------------------------------------------------------- Gerente
@@ -2558,6 +2612,7 @@ main>section.meio{margin:auto 0}
 .at::-webkit-scrollbar{display:none}
 .at button{flex:none;font-size:15px;padding:0 18px}
 #lCasas button[aria-pressed=true]{background:var(--cor);color:#17191c;font-weight:600}
+.oculta{position:relative}.oculta input{padding-right:58px}.oculta button{position:absolute;right:1px;top:1px;bottom:1px;width:54px;min-height:0;padding:0;background:none;display:grid;place-items:center;color:var(--txt2)}.oculta button:active{transform:none}
 .sug{display:flex;flex-wrap:wrap;gap:8px}.sug button{min-height:44px;font-size:15px;padding:0 16px}
 .num button{font-size:24px;min-height:calc(58px*var(--k))}
 .cor button{padding:0;display:grid;place-items:center}
@@ -2643,6 +2698,8 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <symbol id="i-pausa" viewBox="0 0 24 24"><path d="M8 5h2v14H8zM14 5h2v14h-2z"/></symbol>
 <symbol id="i-rec" viewBox="0 0 24 24"><path d="M12 6v12l-9-6zM21 6v12l-9-6z"/></symbol>
 <symbol id="i-ava" viewBox="0 0 24 24"><path d="M3 6v12l9-6zM12 6v12l9-6z"/></symbol>
+<symbol id="i-olho" viewBox="0 0 24 24"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-olhox" viewBox="0 0 24 24"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12zM4 4l16 16"/><circle cx="12" cy="12" r="3"/></symbol>
 <symbol id="i-lapis" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18z"/></symbol>
 </svg>
 
@@ -2724,7 +2781,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <p id="hTit" class="dica"></p>
 <div id="hEm" class="chips"></div>
 <form id="fHora" class="linha"><input type="time" id="hh"><button id="hBt">Marcar</button></form>
-<p class="dica">O horário fica gravado no ar e funciona mesmo com o celular desligado.</p></div>
+<p id="hRec" class="dica" role="status"></p><p id="hNota" class="dica"></p></div>
 </section>
 
 <section id="v-aparelhos" hidden>
@@ -2842,7 +2899,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
   if(b.dataset.b){if(e.detail===0)manda('botao',{nome:b.dataset.b});return}
   if('aba' in b.dataset){vibra();aba=b.dataset.aba;folha='';pinta();document.querySelector('main').scrollTop=0}
   if('ir' in b.dataset)ir(b.dataset.ir)});
-function ir(f){if(f!==folha)para();folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
+function ir(f){if(f!==folha){para();escondeTudo()}folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
 
 function modo(p){$('disco').hidden=p;$('area').hidden=!p;const b=$('mToque');b.setAttribute('aria-pressed',p);b.innerHTML=icone(p?'setas':'toque')+'<span>'+(p?'Setas':'Toque')+'</span>'}
 $('mToque').onclick=()=>{vibra();modo($('area').hidden)};
@@ -2899,8 +2956,15 @@ function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=
   const a=est.aparelhos,usados=unicos(a.map(x=>x.comodo));sugere('sC','nc',[...usados,...['Sala','Quarto','Cozinha','Escritório'].filter(c=>!usados.some(u=>u.toLowerCase()===c.toLowerCase()))].slice(0,8));sugere('sK','nk',unicos(a.map(x=>x.casa)))}
 $('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
   $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
+/* senha: escondida, com um olho para conferir o que foi digitado */
+const esconde=[...$$('input[type=password]')].map(i=>{const d=document.createElement('div'),b=document.createElement('button');d.className='oculta';b.type='button';i.replaceWith(d);d.append(i,b);
+  i.autocapitalize='none';i.spellcheck=false;i.setAttribute('autocorrect','off');
+  const mostra=v=>{i.type=v?'text':'password';b.innerHTML=icone(v?'olhox':'olho');b.setAttribute('aria-label',v?'Esconder':'Mostrar o que digitei');b.setAttribute('aria-pressed',v)};
+  b.onpointerdown=e=>e.preventDefault();b.onclick=()=>{vibra();const p=i.selectionStart;mostra(i.type==='password');if(document.activeElement===i)i.setSelectionRange(p,p)};mostra(false);return()=>mostra(false)});
+const escondeTudo=()=>esconde.forEach(f=>f());
+document.addEventListener('visibilitychange',()=>{if(document.hidden)escondeTudo()});
 $('fHs').onsubmit=async e=>{e.preventDefault();const m=$('hsE').value.trim(),v=$('hsS').value;if(!m||!v){avisa('Preencha o e-mail e a senha.');$(m?'hsS':'hsE').focus();return}
-  $('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{email:m,senha:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsS').value='';folha=''}le()};
+  escondeTudo();$('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{email:m,senha:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsS').value='';folha=''}le()};
 $('sairHs').onclick=()=>manda('hs_sair').then(le);
 $('sairLG').onclick=()=>manda('lg_sair').then(le);
 $('favAuto').onclick=()=>ajusta({favoritos:est.ajustes.favoritos===null?autoFav().map(a=>a.nome):null});
@@ -3008,7 +3072,7 @@ let hAcao='desligar',hOcup=false;
 const minutos=()=>{const d=new Date();return d.getHours()*60+d.getMinutes()},dois=n=>String(n).padStart(2,'0');
 function quando(h){if(h.relogio!=null)return dois(Math.floor(h.relogio/60))+':'+dois(h.relogio%60);
   const d=new Date(Math.round(h.fim/60)*60000);return dois(d.getHours())+':'+dois(d.getMinutes())+(d.toDateString()===new Date().toDateString()?'':' de amanhã')}
-async function marca(d,txt){if(hOcup)return;hOcup=true;pintaHora();avisa(txt);clearTimeout(tAv);
+async function marca(d,txt){if(hOcup)return;hOcup=true;pintaHora();if(!est.ar.pelo_celular){avisa(txt);clearTimeout(tAv)}
   try{await manda('horario',d)}finally{hOcup=false;await le();pintaHora()}}
 for(const h of[1,2,3,4,6,8]){const b=document.createElement('button');b.textContent=h+' h';b.onclick=()=>{vibra();marca({acao:hAcao,em:h*60,agora:minutos()},'Marcando no ar…')};$('hEm').append(b)}
 $$('[data-h]').forEach(b=>b.onclick=()=>{vibra();hAcao=b.dataset.h;pintaHora()});
@@ -3017,6 +3081,8 @@ $('fHora').onsubmit=e=>{e.preventDefault();const v=$('hh').value;if(!v){avisa('E
 function pintaHora(){const H=est&&est.ar&&est.ar.horarios||{},ac=['desligar','ligar'].filter(k=>k in H);
   $('arHora').hidden=!ac.length;if(!ac.length)return;if(!ac.includes(hAcao))hAcao=ac[0];
   $('hAcao').hidden=ac.length<2;$$('[data-h]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.h===hAcao));
+  const pc=!!est.ar.pelo_celular;$('hRec').textContent=est.ar.recado||'';$('hRec').hidden=!est.ar.recado;
+  $('hNota').textContent=pc?'Quem manda na hora é este celular: deixe-o ligado, com internet e com o Termux aberto. Vale uma vez.':'O horário fica gravado no ar e funciona mesmo com o celular desligado.';
   $('hTit').textContent=(hAcao==='ligar'?'Ligar':'Desligar')+' daqui a:';$('hh').setAttribute('aria-label','Hora para '+hAcao);
   $$('#hEm button,#hBt,#hMarcas button').forEach(b=>b.disabled=hOcup);
   const L=ac.filter(k=>H[k]).map(k=>[k,(k==='ligar'?'Liga às ':'Desliga às ')+quando(H[k])]);
