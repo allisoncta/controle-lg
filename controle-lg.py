@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.15"
+VERSAO = "1.16"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -345,25 +345,48 @@ def procurar_tvs():
 
 
 def acordar(macs, ip):
-    """Wake-on-LAN: pede para a TV ligar pela rede."""
+    """Wake-on-LAN: pede para a TV ligar pela rede. Devolve quantos sairam e o ultimo erro."""
     destinos = ["255.255.255.255"]
     if ip:
         destinos += [ip.rsplit(".", 1)[0] + ".255", ip]
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    saidas, foram, erro = [], 0, ""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        saidas.append(s)
+        # Com Wi-Fi e 5G ligados juntos, prende uma das saidas ao lado em que a TV esta.
+        if ip:
+            local = None
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as v:
+                try:
+                    v.connect((ip, 9))
+                    local = v.getsockname()[0]
+                except OSError:
+                    pass
+            if local:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                saidas.append(s)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.bind((local, 0))
+    except OSError as e:
+        erro = e.strerror or str(e)
     try:
         for _ in range(3):
             for mac in macs:
                 pacote = b"\xff" * 6 + bytes.fromhex(re.sub("[^0-9a-fA-F]", "", mac)) * 16
-                for d in destinos:
-                    for porta in (9, 7):
-                        try:
-                            s.sendto(pacote, (d, porta))
-                        except OSError:
-                            pass
+                for s in saidas:
+                    for d in destinos:
+                        for porta in (9, 7):
+                            try:
+                                s.sendto(pacote, (d, porta))
+                                foram += 1
+                            except OSError as e:
+                                erro = e.strerror or str(e)
             time.sleep(0.1)
     finally:
-        s.close()
+        for s in saidas:
+            s.close()
+    return foram, erro
 
 
 # ---------------------------------------------------------- Configuracao
@@ -490,6 +513,7 @@ class TV:
         self._acordar_laco = threading.Event()
         self._calma = 0                 # logo depois de desligar, nao religa a conversa
         self._chamando = threading.Lock()
+        self.alerta = ""                # o que houve no ultimo pedido de ligar que nao deu certo
         threading.Thread(target=self._rodar, daemon=True).start()
 
     # laco principal -----------------------------------------------------
@@ -710,10 +734,20 @@ class TV:
 
         def rede():
             p = self.pedir("com.webos.service.connectionmanager/getinfo")
-            macs = [(p.get(k) or {}).get("macAddress") for k in ("wiredInfo", "wifiInfo")]
-            macs = [m for m in macs if m and len(re.sub("[^0-9a-fA-F]", "", m)) == 12]
-            if macs:
-                self.cfg["macs"] = macs
+            guarda({"cabo": (p.get("wiredInfo") or {}).get("macAddress"),
+                    "Wi-Fi": (p.get("wifiInfo") or {}).get("macAddress")})
+
+        def rede2():
+            guarda({"sistema": self.pedir("com.webos.service.update/getCurrentSWInformation").get("device_id")})
+
+        def guarda(novos):
+            """Junta os enderecos de rede da TV: e por eles que ela e chamada para ligar."""
+            limpo = lambda m: re.sub("[^0-9a-f]", "", str(m or "").lower())
+            tem = dict(self.cfg.get("redes") or {})
+            tem.update((k, limpo(m)) for k, m in novos.items() if len(limpo(m)) == 12 and int(limpo(m), 16))
+            if tem and tem != self.cfg.get("redes"):
+                self.cfg["redes"] = tem
+                self.cfg["macs"] = list(dict.fromkeys(tem.values()))
                 self._salvar()
 
         tenta(lambda: self.pedir("audio/getVolume", assinar=self._ouvir_volume))
@@ -724,6 +758,7 @@ class TV:
         tenta(apps)
         tenta(entradas)
         tenta(rede)
+        tenta(rede2)
         tenta(self._abrir_ponteiro)
         if not self.cfg.get("uid"):
             for a in procurar_ssdp(2):
@@ -854,14 +889,28 @@ class TV:
     def _chamar(self, macs):
         """Repete o chamado: no Wi-Fi, um so as vezes se perde com a TV dormindo."""
         with self._chamando:
-            fim, seguidas = time.time() + 30, 0
+            self.alerta = ""
+            fim, seguidas, sinais, erro, atendeu = time.time() + 45, 0, 0, "", False
             while time.time() < fim and not self.removida and seguidas < 3:
                 # "conectada" so vale se durar: em espera, a TV aceita a conexao e avisa depois
                 seguidas = seguidas + 1 if self.situacao == "conectada" else 0
                 if not seguidas:
-                    acordar(macs, self.cfg["ip"])
+                    n, e = acordar(macs, self.cfg["ip"])
+                    sinais, erro = sinais + n, e or erro
+                    if self._ws and self.situacao == "desligada":
+                        atendeu = True          # em espera, mas atendendo: pede direto a ela
+                        try:
+                            self.pedir("system/turnOn", espera=1)
+                        except Falha:
+                            pass
                     self._acordar_laco.set()
                 time.sleep(1)
+            if seguidas or self.removida:
+                return
+            tem = self.cfg.get("redes") or {}
+            self.alerta = "A TV não ligou. Sinais enviados: %d. Endereços da TV: %s. Ela respondeu dormindo: %s.%s" % (
+                sinais, ", ".join(tem) or "sem detalhe", "sim" if atendeu else "não",
+                " Erro: %s." % erro if erro else "")
 
     def icone(self, app):
         """Desenho do app, buscado na propria TV."""
@@ -871,7 +920,10 @@ class TV:
         return baixar_icone(u.geturl())
 
     def estado(self):
+        if self.situacao == "conectada" and not self._chamando.locked():
+            self.alerta = ""
         return {"situacao": self.situacao, "motivo": self.motivo, "externo": self.externo, "volume": self.volume, "mudo": self.mudo,
+                "alerta": self.alerta,
                 "apps": self.apps, "entradas": self.entradas}
 
 
