@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,7 +38,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.1"
+VERSAO = "1.2"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -346,6 +347,7 @@ class Config:
         self.ativo = d.get("ativo")
         self.lg = d.get("lg") or {}
         self.ares = d.get("ares") or []
+        self.casa = d.get("casa") or ""     # casa mostrada na lista de aparelhos
         self.ajustes = dict(AJUSTES_PADRAO, **(d.get("ajustes") or {}))
 
     def salvar(self):
@@ -355,7 +357,8 @@ class Config:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"tvs": self.tvs, "ativo": self.ativo, "lg": self.lg,
-                           "ares": self.ares, "ajustes": self.ajustes},
+                           "ares": self.ares, "casa": self.casa,
+                           "ajustes": self.ajustes},
                           f, ensure_ascii=False, indent=1)
             os.replace(tmp, ARQ_CONFIG)
 
@@ -502,8 +505,16 @@ class TV:
                 self.cfg.pop("chave", None)
                 raise Falha("A conexão foi recusada na TV.")
             if p.get("pairingType"):
+                if self.cfg.get("chave") and self._outra_tv():
+                    raise OSError("outra TV esta usando esse IP")
                 self.situacao = "autorizar"
         self._salvar()
+
+    def _outra_tv(self):
+        """Em outra casa, uma TV diferente pode ter o mesmo endereco IP."""
+        uid = self.cfg.get("uid")
+        return bool(uid) and any(a["ip"] == self.cfg["ip"] and a["uid"] and a["uid"] != uid
+                                 for a in procurar_ssdp(2))
 
     def _escutar(self):
         ws = self._ws
@@ -783,8 +794,12 @@ class ContaLG:
         if not ares:
             raise Falha("A conta conectou, mas não tem ar-condicionado LG nela.")
         self.cfg.lg = {"token": token, "cliente": cliente}
-        nomes = {a["id"]: a["nome"] for a in self.cfg.ares}
-        self.cfg.ares = [dict(a, nome=nomes.get(a["id"], a["nome"])) for a in ares]
+        antes = {a["id"]: a for a in self.cfg.ares}
+        self.cfg.ares = [dict(a, casa=self.cfg.casa, **{
+            k: v for k, v in antes.get(a["id"], {}).items() if k in ("comodo",)}) for a in ares]
+        for a in self.cfg.ares:
+            for k in ("nome", "casa"):
+                a[k] = antes.get(a["id"], a).get(k, a[k])
         self._perfis.clear()
         self.erro = None
         self.cfg.salvar()
@@ -937,6 +952,7 @@ class Gerente:
     def __init__(self, ip=None):
         self.cfg = Config()
         self.lg = ContaLG(self.cfg)
+        self.voz = Voz(self)
         self.tvs = {t["id"]: TV(t, self.cfg.salvar) for t in self.cfg.tvs}
         self.procurando = False
         self.achadas = []
@@ -990,8 +1006,27 @@ class Gerente:
         if not self._existe(ident):
             raise Falha("Esse aparelho não está mais na lista.")
         self.cfg.ativo = ident
+        self.cfg.casa = self._dados(ident).get("casa", "")
         self.cfg.salvar()
         self._ativar()
+
+    def _dados(self, ident):
+        tipo, _, i = ident.partition(":")
+        lista = self.cfg.tvs if tipo == "tv" else self.cfg.ares
+        return next((d for d in lista if d["id"] == i), {})
+
+    @staticmethod
+    def _mesma(salva, achada):
+        """A mesma TV? Em casas diferentes o IP pode se repetir."""
+        if salva.get("uid") and achada.get("uid"):
+            return salva["uid"] == achada["uid"]
+        return salva["ip"] == achada["ip"]
+
+    def ver_casa(self, nome):
+        if nome not in [d.get("casa", "") for d in self.cfg.tvs + self.cfg.ares]:
+            raise Falha("Essa casa não está mais na lista.")
+        self.cfg.casa = nome
+        self.cfg.salvar()
 
     def procurar(self, sozinho=False):
         if self.procurando:
@@ -1015,24 +1050,33 @@ class Gerente:
         if not end.is_private:
             raise Falha("Use o endereço da TV dentro da sua rede, como 192.168.0.50")
         ip = str(end)
-        achada = next((a for a in self.achadas if a["ip"] == ip), {})
-        cfg = next((t for t in self.cfg.tvs if t["ip"] == ip), None)
+        achada = next((a for a in self.achadas if a["ip"] == ip), {"ip": ip})
+        cfg = next((t for t in self.cfg.tvs if self._mesma(t, achada)), None)
         if cfg is None:
             cfg = {"id": uuid.uuid4().hex[:8], "ip": ip,
-                   "nome": achada.get("nome") or "TV LG", "uid": achada.get("uid", "")}
+                   "nome": achada.get("nome") or "TV LG", "uid": achada.get("uid", ""),
+                   "casa": self.cfg.casa}
             self.cfg.tvs.append(cfg)
             self.tvs[cfg["id"]] = TV(cfg, self.cfg.salvar)
         self.selecionar("tv:" + cfg["id"])
 
-    def renomear(self, ident, nome):
-        nome = " ".join(nome.split())[:40]
-        tipo, _, i = ident.partition(":")
-        for d in (self.cfg.tvs if tipo == "tv" else self.cfg.ares):
-            if d["id"] == i and nome:
-                d["nome"] = nome
-                self.cfg.salvar()
-                return
-        raise Falha("Escreva um nome para o aparelho.")
+    def editar(self, ident, nome, comodo, casa):
+        d = self._dados(ident)
+        nome, comodo, casa = (" ".join(x.split())[:40] for x in (nome, comodo, casa))
+        if not d:
+            raise Falha("Esse aparelho não está mais na lista.")
+        if not nome:
+            raise Falha("Escreva um nome para o aparelho.")
+        # "sala" e "Sala" viram o mesmo comodo
+        for o in self.cfg.tvs + self.cfg.ares:
+            if o is not d:
+                if o.get("comodo", "").casefold() == comodo.casefold():
+                    comodo = o.get("comodo", "")
+                if o.get("casa", "").casefold() == casa.casefold():
+                    casa = o.get("casa", "")
+        d.update(nome=nome, comodo=comodo, casa=casa)
+        self.cfg.casa = casa
+        self.cfg.salvar()
 
     def remover(self, ident):
         tipo, _, i = ident.partition(":")
@@ -1053,6 +1097,8 @@ class Gerente:
     def _acertar_ativo(self):
         if not self._existe(self.cfg.ativo):
             self.cfg.ativo = self._primeiro()
+        if self.cfg.casa not in [d.get("casa", "") for d in self.cfg.tvs + self.cfg.ares]:
+            self.cfg.casa = self._dados(self.cfg.ativo or "").get("casa", "")
         self.cfg.salvar()
         self._ativar()
 
@@ -1060,19 +1106,416 @@ class Gerente:
         self._visto = time.time()
         ativo = self.cfg.ativo
         tipo, _, ident = (ativo or "").partition(":")
-        salvos = {t["ip"] for t in self.cfg.tvs}
+
+        def lugar(d):
+            return {"nome": d.get("nome") or "TV LG", "comodo": d.get("comodo", ""),
+                    "casa": d.get("casa", "")}
         return {
             "versao": VERSAO, "ativo": ativo, "tipo": tipo,
-            "aparelhos": [{"id": "tv:" + t["id"], "nome": t.get("nome") or "TV LG",
-                           "info": "TV · " + t["ip"]} for t in self.cfg.tvs]
-                         + [{"id": "ar:" + a["id"], "nome": a["nome"],
-                             "info": "Ar-condicionado"} for a in self.cfg.ares],
+            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], info="TV · " + t["ip"])
+                           for t in self.cfg.tvs]
+                         + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado")
+                            for a in self.cfg.ares],
+            "casa": self.cfg.casa,
             "procurando": self.procurando,
-            "achadas": [a for a in self.achadas if a["ip"] not in salvos],
+            "achadas": [a for a in self.achadas
+                        if not any(self._mesma(t, a) for t in self.cfg.tvs)],
             "tv": self.tvs[ident].estado() if tipo == "tv" and ident in self.tvs else None,
             "ar": self.lg.estado(ident) if tipo == "ar" else None,
             "lg": bool(self.cfg.lg.get("token")), "ajustes": self.cfg.ajustes,
         }
+
+
+# -------------------------------------------------------------------- Voz
+
+NUMEROS = {p: i for i, p in enumerate(
+    "zero um dois tres quatro cinco seis sete oito nove dez onze doze treze quatorze quinze "
+    "dezesseis dezessete dezoito dezenove vinte".split())}
+NUMEROS.update(uma=1, duas=2, catorze=14, meia=6, trinta=30, quarenta=40, cinquenta=50,
+               sessenta=60, setenta=70, oitenta=80, noventa=90, cem=100)
+COMODOS = set("sala quarto cozinha escritorio varanda banheiro suite copa garagem lavanderia "
+              "corredor hall quintal area sotao porao".split())
+VERBO = (r"(?:liga|ligar|ligue|desliga|desligar|desligue|abre|abrir|abra|coloca|colocar|coloque|poe|"
+         r"por|bota|botar|muda|mudar|mude|aumenta|aumentar|aumente|diminui|diminuir|diminua|sobe|"
+         r"abaixa|abaixar|abaixe|baixa|baixar|pausa|pausar|pause|volta|voltar|vai|tira|silencia|deixa|"
+         r"escreve|digita|esfria|esquenta|oscila|para|troca|trocar|aperta|entra|sai|fecha)")
+APELIDOS = {"disney plus": "disney", "disney mais": "disney", "prime": "prime video",
+            "amazon": "prime video", "hbo": "max", "hbo max": "max", "globo play": "globoplay",
+            "you tube": "youtube", "net flix": "netflix"}
+EXEMPLO = "Tente algo como: liga o ar do quarto."
+
+
+def simples(t):
+    """Minusculas, sem acento nem pontuacao, com os numeros em algarismos."""
+    t = unicodedata.normalize("NFD", t.lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    t = re.sub(r"(\d)[.,](\d)", r"\1 ponto \2", t.replace("+", " plus ").replace("°", " graus "))
+    saida = []
+    for p in re.sub(r"[^a-z0-9]+", " ", t).split():
+        n = NUMEROS.get(p)
+        # "vinte e dois" -> 22 ("um" sozinho pode ser artigo, mas nao atrapalha)
+        if n is not None and 0 < n < 10 and len(saida) > 1 and saida[-1] == "e" \
+                and saida[-2] in ("20", "30", "40", "50", "60", "70", "80", "90"):
+            saida.pop()
+            saida[-1] = str(int(saida[-1]) + n)
+        else:
+            saida.append(p if n is None else str(n))
+    return " ".join(saida)
+
+
+class Voz:
+    """Entende pedidos falados ou escritos, sem depender de frase decorada."""
+
+    def __init__(self, gerente):
+        self.g = gerente
+        self.trava = threading.Lock()
+
+    def fazer(self, original):
+        t = simples(original)
+        t = re.sub(r"^(?:(?:ei|oi|ok|por favor|voce|pode|poderia|quero|queria|que|eu|claude|controle) )+", "", t)
+        if not t:
+            raise Falha("Não ouvi nada. " + EXEMPLO)
+        if not self.trava.acquire(blocking=False):
+            raise Falha("Ainda estou fazendo o pedido anterior.")
+        try:
+            m = re.match(r"(?:escreve|escrever|escreva|digita|digitar|digite) ", t)
+            if m:
+                tv = self._tv_pronta(self._escolher("tv", ""))
+                texto = original.strip().split(None, 1)[1]
+                tv.texto(texto)
+                return "Escrevi: " + texto
+            # "desliga a tv e o ar" -> "desliga a tv e desliga o ar"
+            t = re.sub(r"\b(liga|ligar|desliga|desligar)\b((?: (?!e )\w+)+) e (?=(?:[oa] )?(?:ar|tv|televisao)\b)",
+                       r"\1\2 e \1 ", t)
+            partes = re.split(r" (?:e|depois|e depois|e tambem) (?=%s\b)" % VERBO, t)
+            feitos, antes = [], None
+            for parte in partes:
+                try:
+                    msg, antes = self._parte(parte, antes)
+                except Falha as e:
+                    raise Falha(". ".join(feitos + [str(e)]))
+                feitos.append(msg)
+            return ". ".join(feitos)
+        finally:
+            self.trava.release()
+
+    # quem ---------------------------------------------------------------
+    def _aparelhos(self, tipo):
+        lista = self.g.cfg.tvs if tipo == "tv" else self.g.cfg.ares
+        return [(tipo + ":" + d["id"], d) for d in lista]
+
+    def _escolher(self, tipo, t):
+        """Acha o aparelho pelo comodo, pelo nome ou pela casa."""
+        rotulo = "TV" if tipo == "tv" else "ar"
+        todos = self._aparelhos(tipo)
+        if not todos:
+            raise Falha("Nenhuma TV foi adicionada ainda." if tipo == "tv"
+                        else "Nenhum ar LG foi adicionado ainda.")
+        falado = set(t.split())
+        casa = [x for x in todos if x[1].get("casa") and
+                re.search(r"\b%s\b" % re.escape(simples(x[1]["casa"])), t)]
+        aqui = casa or [x for x in todos if x[1].get("casa", "") == self.g.cfg.casa] or todos
+        vazias = set("tv lg ar do da de o a condicionado webos televisao 1".split())
+
+        def pontos(d):
+            return len(falado & (set(simples(d.get("comodo", "") + " " + d["nome"]).split()) - vazias))
+
+        lugares = {p for _, d in self._aparelhos("tv") + self._aparelhos("ar")
+                   for p in simples(d.get("comodo", "")).split()} | COMODOS
+        pediu = falado & (lugares - vazias)
+        melhor = max(pontos(d) for _, d in aqui)
+        if pediu and not melhor:
+            raise Falha("Não achei %s em: %s. Confira o cômodo na lista de aparelhos."
+                        % (rotulo, " ".join(sorted(pediu))))
+        certos = [x for x in aqui if pontos(x[1]) == melhor]
+        if len(certos) == 1:
+            return certos[0][0]
+        if self.g.cfg.ativo in [i for i, _ in certos]:
+            return self.g.cfg.ativo
+        nomes = ", ".join(d.get("comodo") or d["nome"] for _, d in certos)
+        raise Falha("Qual %s? Diga o cômodo. Tenho: %s." % (rotulo, nomes))
+
+    def _tv_pronta(self, ident, ligada=True):
+        if self.g.cfg.ativo != ident:
+            self.g.selecionar(ident)
+        tv = self.g.tv()
+        fim = time.time() + 10
+        while tv.situacao == "conectando" and time.time() < fim:
+            time.sleep(0.1)
+        if tv.situacao == "autorizar":
+            raise Falha("Aceite primeiro o pedido de conexão na tela da TV.")
+        if ligada and tv.situacao != "conectada":
+            raise Falha("A TV está desligada ou fora do Wi-Fi.")
+        return tv
+
+    # o que --------------------------------------------------------------
+    def _parte(self, t, antes):
+        tem = lambda r: re.search(r"\b(?:%s)\b" % r, t)
+        ativo = (self.g.cfg.ativo or "").partition(":")[0]
+        if tem("desliga|desligar|desligue|apaga|apagar") and tem("tudo|todos|todas"):
+            return self._desligar_tudo(), antes
+        fala_ar = tem(r"ar|ar condicionado|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
+                      r"esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
+        fala_tv = tem(r"tv|teve|televisao|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
+        if fala_ar and not (fala_tv and not tem("ar")):
+            tipo = "ar"
+        elif fala_tv or self._destino_tv(t, so_testar=True):
+            tipo = "tv"
+        elif antes:
+            tipo = antes.partition(":")[0]
+        else:
+            tipo = ativo or "tv"
+        citou = tem("tv|teve|televisao|ar") or set(t.split()) & COMODOS
+        if antes and antes.startswith(tipo) and not citou:
+            ident = antes
+        else:
+            ident = self._escolher(tipo, t)
+        msg = (self._ar if tipo == "ar" else self._tv)(ident, t, tem, antes == ident)
+        return msg, ident
+
+    def _desligar_tudo(self):
+        feitos = []
+        for ident, d in self._aparelhos("ar"):
+            if d.get("casa", "") == self.g.cfg.casa:
+                i = ident[3:]
+                self.g.lg.atualizar(i, 5)
+                if self.g.lg.estado(i).get("ligado"):
+                    self.g.lg.comandar(i, "ligado", False)
+                    feitos.append(d["nome"])
+        if (self.g.cfg.ativo or "").startswith("tv:") and self.g.tv().situacao == "conectada":
+            self.g.tv().energia()
+            feitos.append(self.g._dados(self.g.cfg.ativo)["nome"])
+        if not feitos:
+            return "Não achei nada ligado"
+        return "Desliguei: " + ", ".join(feitos)
+
+    # ar -----------------------------------------------------------------
+    def _ar(self, ident, t, tem, seguido):
+        lg, i = self.g.lg, ident[3:]
+        nome = self.g._dados(ident)["nome"]
+        lg.atualizar(i, 5)
+        e = lg.estado(i)
+        if not e["pronto"]:
+            raise Falha(lg.erro or "Não consegui ler o ar. Tente de novo.")
+
+        def manda(acao, valor):
+            try:
+                lg.comandar(i, acao, valor)
+            except Falha:
+                if not seguido:
+                    raise
+                time.sleep(3)           # acabou de ligar: da um tempo e tenta de novo
+                lg.comandar(i, acao, valor)
+
+        graus = lambda v: ("%g" % v).replace(".", ",") + "°"
+        desligar = tem("desliga|desligar|desligue|apaga|apagar|tira|para|parar")
+        if tem("qual|quantos|quanto") and tem("temperatura|graus"):
+            fala = [] if e["ambiente"] is None else ["Ambiente em " + graus(e["ambiente"])]
+            if e["ligado"] and e["alvo"] is not None:
+                fala.append("ar em " + graus(e["alvo"]))
+            return ", ".join(fala) or "O ar não informou a temperatura"
+        if tem(r"oscila\w*|balanca\w*|girar?"):
+            if e["vertical"] is None and e["lados"] is None:
+                raise Falha("Este ar não muda a oscilação pelo aplicativo.")
+            manda("lados" if e["vertical"] is None or (tem("lados?") and e["lados"] is not None)
+                  else "vertical", not desligar)
+            return "Oscilação " + ("desligada" if desligar else "ligada")
+        if tem("economia|economico") and e["economia"] is not None:
+            manda("economia", not desligar)
+            return "Economia " + ("desligada" if desligar else "ligada")
+        if tem("desliga|desligar|desligue|apaga|apagar"):
+            manda("ligado", False)
+            return nome + " desligado"
+
+        feito = []
+        if tem("liga|ligar|ligue|acende"):
+            if not e["ligado"]:
+                manda("ligado", True)
+                seguido = True
+                e = lg.estado(i)
+                feito.append(nome + " ligado")
+            else:
+                feito.append(nome + " já estava ligado")
+
+        vento = tem("vento|ventilacao|ventilador|velocidade")
+        if vento and not tem("modo"):
+            for r, nomes in (("silencioso|silencio", ["SLOW", "LOW"]),
+                             ("baixo|baixa|fraco|fraca|minimo|minima|diminui|abaixa", ["LOW", "SLOW"]),
+                             ("medio|media", ["MID"]), ("turbo|maximo|maxima", ["POWER", "HIGH"]),
+                             ("alto|alta|forte|aumenta", ["HIGH", "POWER"]),
+                             ("automatico|automatica|auto", ["AUTO"])):
+                v = next((n for n in nomes if n in e["ventos"]), None)
+                if tem(r) and v:
+                    manda("vento", v)
+                    return ". ".join(feito + ["Vento ajustado"])
+            raise Falha("Diga se o vento é baixo, médio, alto ou automático.")
+
+        for r, m in (("modo (?:de )?(?:frio|gelar|refrigerar|refrigeracao)|refrigera", "COOL"),
+                     ("modo (?:de )?(?:quente|calor|aquecer|aquecimento)|aquece", "HEAT"),
+                     ("modo (?:de )?(?:ventilar|ventilacao|ventilador|vento)|so ventilar?", "FAN"),
+                     ("modo (?:de )?(?:seco|secar|desumidificar)|desumidifica", "AIR_DRY"),
+                     ("modo (?:de )?(?:automatico|auto)|no automatico", "AUTO")):
+            if tem(r):
+                if m not in e["modos"]:
+                    raise Falha("Este ar não tem esse modo.")
+                manda("modo", m)
+                e = lg.estado(i)
+                feito.append("Modo ajustado")
+                break
+
+        n = re.search(r"\b(\d+)(?: e (meia|6))?\b", re.sub(r"\b1 pouco\b", "", t))
+        sobe = tem(r"aumenta\w*|aumente|sobe|subir|mais quente|esquenta\w*|(?:com|muito|ta|esta|fazendo) frio")
+        desce = tem(r"diminui\w*|diminua|abaixa\w*|abaixe|baixa|baixar|mais frio|mais gelado|esfria\w*|"
+                    r"gela\w*|calor|(?:muito|ta|esta) quente")
+        alvo = None
+        if n and int(n.group(1)) >= 14:
+            alvo = int(n.group(1))
+        elif (sobe or desce) and not (feito and "Modo" in feito[-1]):
+            if e["alvo"] is None:
+                raise Falha("Diga a temperatura, como: 22 graus.")
+            passo = int(n.group(1)) if n else 1
+            alvo = e["alvo"] + (passo if sobe else -passo)
+        if alvo is not None:
+            if not e["ligado"]:
+                raise Falha("O ar está desligado. Diga: liga o ar e coloca em %d graus." % alvo)
+            manda("alvo", alvo)
+            feito.append("%s em %s" % (nome, graus(alvo)))
+        if not feito:
+            raise Falha("Não entendi o que fazer com o ar. " + EXEMPLO)
+        return ". ".join(feito)
+
+    # TV -----------------------------------------------------------------
+    def _destino_tv(self, t, tv=None, so_testar=False):
+        """App ou entrada citados na frase."""
+        if tv is None:
+            i = (self.g.cfg.ativo or "").partition(":")[2]
+            tv = self.g.tvs.get(i) or next(iter(self.g.tvs.values()), None)
+        if tv is None:
+            return None
+        frase = " %s " % t
+        for a, b in sorted(APELIDOS.items(), key=lambda x: -len(x[0])):
+            frase = frase.replace(" %s " % a, " %s " % b)
+        opcoes = [("entrada", e["id"], e["nome"]) for e in tv.entradas] \
+            + [("app", a["id"], a["nome"]) for a in tv.apps]
+        achou = []
+        for tipo, ident, nome in opcoes:
+            n = re.sub(r" plus$", "", simples(nome))
+            curto = n.split(" ")[0] if len(n.split()) > 3 else n   # "spotify musica e podcasts"
+            for alvo in {n, curto, re.sub(r"^hdmi (\d)$", r"hdmi \1", n)}:
+                if len(alvo) > 2 and " %s " % alvo in frase:
+                    achou.append((len(alvo), tipo, ident, nome))
+        return max(achou)[1:] if achou else None
+
+    def _tv(self, ident, t, tem, seguido):
+        nome = self.g._dados(ident)["nome"]
+        if tem("desliga|desligar|desligue") and not tem("mudo|som"):
+            tv = self._tv_pronta(ident, ligada=False)
+            if tv.situacao != "conectada":
+                return nome + " já está desligada"
+            tv.energia()
+            return nome + " desligada"
+        if tem("liga|ligar|ligue") and not tem("som"):
+            tv = self._tv_pronta(ident, ligada=False)
+            if tv.situacao == "conectada":
+                return nome + " já está ligada"
+            tv.energia()
+            fim = time.time() + 20
+            while tv.situacao != "conectada" and time.time() < fim:
+                time.sleep(0.2)
+            if tv.situacao != "conectada":
+                return "Pedi para ligar, mas %s ainda não respondeu" % nome
+            return nome + " ligada"
+
+        tv = self._tv_pronta(ident)
+        fim = time.time() + 4
+        while not tv.apps and time.time() < fim:   # acabou de conectar
+            time.sleep(0.1)
+        num = re.search(r"\b(\d+)\b", re.sub(r"\b1 pouco\b", "", t))
+        n = int(num.group(1)) if num else None
+
+        def aperta(b, vezes=1, pausa=0.12):
+            for k in range(vezes):
+                if k:
+                    time.sleep(pausa)
+                tv.botao(b)
+
+        if tem("desmuta|tira do mudo|sai do mudo|desliga o mudo|(?:volta|liga|devolve)(?: com)? o som"):
+            if tv.mudo:
+                aperta("MUTE")
+            return "Som ligado"
+        if tem("mudo|muta|silencia|silencio|sem som|(?:tira|corta|desliga) o som"):
+            if not tv.mudo:
+                aperta("MUTE")
+            return "TV no mudo"
+        mais = tem(r"aumenta\w*|aumente|sobe|subir|mais alto|mais volume")
+        menos = tem(r"diminui\w*|diminua|abaixa\w*|abaixe|baixa|baixar|desce|mais baixo|menos volume")
+        if tem("canal|canais"):
+            c = re.search(r"\b(\d{1,4})(?: (?:ponto|traco) (\d{1,2}))?\b", t)
+            if c:
+                for d in c.group(1):
+                    aperta(d)
+                    time.sleep(0.15)
+                if c.group(2):
+                    aperta("DASH")
+                    for d in c.group(2):
+                        time.sleep(0.15)
+                        aperta(d)
+                time.sleep(0.15)
+                aperta("ENTER")
+                return "Canal " + c.group(1) + ("." + c.group(2) if c.group(2) else "")
+            if menos or tem("anterior|volta|voltar"):
+                aperta("CHANNELDOWN")
+                return "Canal anterior"
+            if mais or tem("proximo|passa|passar|muda|mudar|troca|trocar|outro"):
+                aperta("CHANNELUP")
+                return "Próximo canal"
+        if tem("volume") and n is not None and not (
+                (mais or menos) and n <= 10 and not tem("para|pra|em|no|ate")):
+            if n > 100:
+                raise Falha("O volume vai de 0 a 100.")
+            tv.pedir("audio/setVolume", {"volume": n})
+            return "Volume em %d" % n
+        if mais or menos:
+            aperta("VOLUMEUP" if mais else "VOLUMEDOWN", min(n or 3, 20))
+            return "Aumentei o volume" if mais else "Abaixei o volume"
+
+        destino = self._destino_tv(t, tv)
+        if destino:
+            tipo, alvo, titulo = destino
+            (tv.trocar_entrada if tipo == "entrada" else tv.abrir)(alvo)
+            return "Abrindo " + titulo
+        if tem("tv ao vivo|antena|ao vivo|tv aberta"):
+            tv.abrir("com.webos.app.livetv")
+            return "Abrindo a TV ao vivo"
+        for r, b, msg in (
+                ("pausa|pausar|pause", "PAUSE", "Pausado"),
+                ("play|continua|continuar|despausa|toca|tocar|da play", "PLAY", "Tocando"),
+                ("avanca|avancar|adianta", "FASTFORWARD", "Avançando"),
+                ("retrocede|recua|recuar|rebobina", "REWIND", "Recuando"),
+                ("inicio|home|tela inicial|pagina inicial", "HOME", "Tela inicial"),
+                ("ok|okay|confirma|confirmar|seleciona|selecionar|enter", "ENTER", "OK"),
+                ("menu|configuracoes|ajustes", "MENU", "Abrindo o menu"),
+                ("guia|programacao", "GUIDE", "Abrindo o guia"),
+                ("sai|sair|fecha|fechar", "EXIT", "Saindo"),
+                ("cima", "UP", "Para cima"), ("baixo", "DOWN", "Para baixo"),
+                ("esquerda", "LEFT", "Para a esquerda"), ("direita", "RIGHT", "Para a direita"),
+                ("volta|voltar|volte", "BACK", "Voltando")):
+            if tem(r):
+                aperta(b, min(n or 1, 20) if b in ("UP", "DOWN", "LEFT", "RIGHT") else 1, 0.25)
+                return msg
+        m = re.search(r"\b(?:na|no|para a|para o|pra|pro)(?: canal)? (.+)$", t)
+        if m:
+            procura = re.sub(r"\b(?:tv|televisao|da|do|sala|quarto)\b", " ", m.group(1)).split()
+            try:
+                canais = tv.pedir("tv/getChannelList", espera=10).get("channelList") or []
+            except Falha:
+                canais = []
+            for c in canais:
+                nomes = simples(c.get("channelName") or "").split()
+                if procura and all(p in nomes for p in procura) and c.get("channelId"):
+                    tv.pedir("tv/openChannel", {"channelId": c["channelId"]})
+                    return "Canal " + c["channelName"]
+        raise Falha("Não entendi. Você pode dizer: abre a Netflix, volume em 10, liga o ar do quarto.")
 
 
 # ------------------------------------------------------------- Atualizacao
@@ -1167,7 +1610,7 @@ header{display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area
 #sit::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--txt2);margin-right:7px}
 .on #sit::before{background:var(--ok)}
 .red{width:52px;height:52px;min-height:52px;border-radius:50%;padding:0;display:grid;place-items:center;flex:none}
-#engrenagem{background:none}
+#engrenagem,#mic{background:none;width:44px}
 #energia{color:var(--verm)}
 main{flex:1;overflow-y:auto;padding:4px 16px 10px;display:flex;flex-direction:column}
 main>section{display:flex;flex-direction:column;gap:clamp(8px,1.6dvh,16px);width:100%}
@@ -1193,6 +1636,8 @@ main>section.meio{margin:auto 0}
 .at{display:flex;gap:10px;overflow-x:auto;margin:0 -16px;padding:0 16px;scrollbar-width:none}
 .at::-webkit-scrollbar{display:none}
 .at button{flex:none;font-size:15px;padding:0 18px}
+#lCasas button[aria-pressed=true]{background:var(--cor);color:#17191c;font-weight:600}
+.sug{display:flex;flex-wrap:wrap;gap:8px}.sug button{min-height:44px;font-size:15px;padding:0 16px}
 .num button{font-size:24px;min-height:calc(58px*var(--k))}
 .cor button{padding:0;display:grid;place-items:center}
 .cor i{width:60%;height:12px;border-radius:6px;display:block}
@@ -1221,6 +1666,9 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .chips{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .chips button{font-size:15px;padding:0 4px}
 .chips button[aria-pressed=true]{background:var(--cor);color:#17191c;font-weight:600}
+#fala{width:112px;height:112px;border-radius:50%;padding:0;display:grid;place-items:center;margin:8px auto 0;background:var(--cor);color:#17191c}#fala svg{width:44px;height:44px}
+#fala.ouve{background:var(--verm);animation:pulsa 1.2s ease-in-out infinite}@keyframes pulsa{50%{box-shadow:0 0 0 14px rgba(255,97,87,.22)}}
+#fSit{text-align:center;color:var(--txt2)}#fTxt{text-align:center;font-size:20px;min-height:54px;overflow-wrap:anywhere}
 .bolas{display:flex;gap:10px}
 .bolas button{width:52px;height:52px;min-height:0;border-radius:50%;padding:0;border:4px solid var(--fundo)}
 .bolas button[aria-pressed=true]{box-shadow:0 0 0 3px var(--txt)}
@@ -1235,7 +1683,7 @@ nav button{background:none;min-height:54px;font-size:13px;color:var(--txt2);disp
 nav button[aria-current=page]{color:var(--txt);font-weight:600}
 #aviso{position:fixed;left:16px;right:16px;bottom:calc(80px + env(safe-area-inset-bottom));max-width:428px;margin:0 auto;background:var(--txt);color:#17191c;border-radius:14px;padding:13px 16px;opacity:0;transform:translateY(10px);transition:.18s;pointer-events:none;font-size:15px}
 #aviso.v{opacity:1;transform:none}
-@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
@@ -1256,12 +1704,14 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <symbol id="i-num" viewBox="0 0 24 24"><path d="M6 6h.01M12 6h.01M18 6h.01M6 12h.01M12 12h.01M18 12h.01M6 18h.01M12 18h.01M18 18h.01" stroke-width="3.4"/></symbol>
 <symbol id="i-app" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
 <symbol id="i-tec" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
 <symbol id="i-est" viewBox="0 0 24 24"><path d="m12 4 2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z"/></symbol>
 <symbol id="i-lapis" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18z"/></symbol>
 </svg>
 
 <header>
 <button id="troca" aria-label="Trocar de aparelho"><b><span id="nome">Controle LG</span><svg><use href="#i-d"/></svg></b><span id="sit" role="status">Abrindo</span></button>
+<button id="mic" class="red" aria-label="Falar um comando"><svg><use href="#i-mic"/></svg></button>
 <button id="engrenagem" class="red" aria-label="Ajustes do controle"><svg><use href="#i-aj"/></svg></button>
 <button id="energia" class="red" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button>
 </header>
@@ -1321,10 +1771,19 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <section id="v-aparelhos" hidden>
 <div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Aparelhos</h1></div>
+<div id="lCasas" class="at" role="group" aria-label="Casa"></div>
 <div id="lDisp" class="lista"></div>
-<form id="fNome" class="lista" hidden><label for="nn" class="dica">Nome do aparelho</label><input type="text" id="nn" maxlength="40" autocomplete="off"><button class="pri">Salvar nome</button><button type="button" id="tira">Tirar da lista</button></form>
 <button data-ir="adicionar" class="pri">Adicionar TV</button>
 <button data-ir="conta" id="bConta">Adicionar ar-condicionado LG</button>
+</section>
+
+<section id="v-editar" hidden>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Editar aparelho</h1></div>
+<form id="fNome" class="lista" style="gap:10px"><label for="nn">Nome</label><input type="text" id="nn" maxlength="40" autocomplete="off">
+<label for="nc" style="margin-top:8px">Cômodo</label><input type="text" id="nc" maxlength="40" autocomplete="off" placeholder="Sala"><div id="sC" class="sug"></div>
+<label for="nk" style="margin-top:8px">Casa</label><input type="text" id="nk" maxlength="40" autocomplete="off" placeholder="Minha casa"><div id="sK" class="sug"></div>
+<p class="dica">Preencha a casa só se você usa o controle em mais de um lugar.</p>
+<button class="pri">Salvar</button><button type="button" id="tira">Tirar da lista</button></form>
 </section>
 
 <section id="v-adicionar" hidden>
@@ -1346,6 +1805,14 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <p class="dica">O token fica guardado só neste celular. Não mande para ninguém.</p>
 </div>
 <div id="contaOk" class="lista" hidden><p>Sua conta LG está conectada.</p><button id="sairLG">Desconectar a conta LG</button><p class="dica">Para cancelar o acesso de vez, apague também o token no site da LG.</p></div>
+</section>
+
+<section id="v-voz" hidden>
+<div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Falar um comando</h1></div>
+<button id="fala" aria-label="Tocar para falar"><svg><use href="#i-mic"/></svg></button>
+<p id="fSit" role="status"></p><p id="fTxt"></p>
+<form id="fV" class="lista"><label for="cv" class="dica">Ou escreva o pedido</label><input type="text" id="cv" autocomplete="off" enterkeyhint="send" placeholder="Liga o ar do quarto"><button class="pri">Fazer</button></form>
+<p class="dica">Exemplos: “liga o ar do quarto e coloca em 22 graus”, “abre a Netflix na sala”, “volume em 10”, “canal 4”, “desliga tudo”.</p>
 </section>
 
 <section id="v-ajustes" hidden>
@@ -1401,7 +1868,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
   if(b.dataset.b){if(e.detail===0)manda('botao',{nome:b.dataset.b});return}
   if('aba' in b.dataset){vibra();aba=b.dataset.aba;folha='';pinta();document.querySelector('main').scrollTop=0}
   if('ir' in b.dataset)ir(b.dataset.ir)});
-function ir(f){folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
+function ir(f){if(folha==='voz'&&f!=='voz')para();folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
 
 function modo(p){$('disco').hidden=p;$('area').hidden=!p;$('mSetas').setAttribute('aria-pressed',!p);$('mToque').setAttribute('aria-pressed',p)}
 $('mSetas').onclick=()=>modo(false);$('mToque').onclick=()=>modo(true);
@@ -1433,8 +1900,12 @@ $('busca').onclick=()=>manda('procurar').then(le);
 $('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
 $('fT').onsubmit=async e=>{e.preventDefault();const v=$('tx').value;if(!v){avisa('Escreva algo antes de enviar.');return}if(await manda('texto',{texto:v}))$('tx').value=''};
 $('apaga').onclick=()=>manda('apagar',{n:1});$('conf').onclick=()=>manda('confirmar');
-$('fNome').onsubmit=async e=>{e.preventDefault();if(await manda('renomear',{id:editando,nome:$('nn').value}))editando='';le()};
-$('tira').onclick=async()=>{await manda('remover',{id:editando});editando='';le()};
+$('fNome').onsubmit=async e=>{e.preventDefault();if(await manda('editar',{id:editando,nome:$('nn').value,comodo:$('nc').value,casa:$('nk').value}))folha='aparelhos';le()};
+$('tira').onclick=async()=>{if(await manda('remover',{id:editando}))folha='aparelhos';le()};
+const unicos=l=>[...new Set(l.filter(Boolean))];
+function sugere(el,campo,l){$(el).replaceChildren(...l.map(n=>{const b=document.createElement('button');b.type='button';b.textContent=n;b.onclick=()=>{vibra();$(campo).value=n};return b}))}
+function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=d.comodo;$('nk').value=d.casa;$('tira').hidden=!d.id.startsWith('tv:');
+  const a=est.aparelhos,usados=unicos(a.map(x=>x.comodo));sugere('sC','nc',[...usados,...['Sala','Quarto','Cozinha','Escritório'].filter(c=>!usados.some(u=>u.toLowerCase()===c.toLowerCase()))].slice(0,8));sugere('sK','nk',unicos(a.map(x=>x.casa)))}
 $('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
   $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
 $('sairLG').onclick=()=>manda('lg_sair').then(le);
@@ -1466,13 +1937,42 @@ function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;docu
   $('favAuto').setAttribute('aria-pressed',a.favoritos===null);$('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
   $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.'}
 function pintaLista(){
-  if(mudou('disp',[est.aparelhos,est.ativo]))$('lDisp').replaceChildren(...est.aparelhos.map(d=>{const b=bt(d.nome,async()=>{await manda('selecionar',{id:d.id});aba='controle';folha='';le()},d.info);if(d.id===est.ativo)b.setAttribute('aria-current','true');
-    return linha(b,bi('lapis','Renomear ou tirar: '+d.nome,()=>{editando=d.id;$('nn').value=d.nome;$('tira').hidden=!d.id.startsWith('tv:');pinta();$('nn').focus()}))}));
-  $('fNome').hidden=!editando;$('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
+  if(mudou('disp',[est.aparelhos,est.ativo,est.casa])){const por=(x,y)=>(!x)-(!y)||x.localeCompare(y,'pt-BR'),casas=[...new Set(est.aparelhos.map(d=>d.casa))].sort(por);
+    $('lCasas').hidden=casas.length<2;
+    $('lCasas').replaceChildren(...casas.map(c=>{const b=document.createElement('button');b.textContent=c||'Sem casa';b.setAttribute('aria-pressed',c===est.casa);b.onclick=()=>{vibra();manda('casa',{nome:c}).then(le)};return b}));
+    const L=est.aparelhos.filter(d=>d.casa===est.casa),cs=[...new Set(L.map(d=>d.comodo))].sort(por),nos=[];
+    for(const c of cs){if(cs.length>1||c){const h=document.createElement('h2');h.textContent=c||'Sem cômodo';nos.push(h)}
+      for(const d of L.filter(x=>x.comodo===c)){const b=bt(d.nome,async()=>{await manda('selecionar',{id:d.id});aba='controle';folha='';le()},d.info);if(d.id===est.ativo)b.setAttribute('aria-current','true');
+        nos.push(linha(b,bi('lapis','Editar: '+d.nome,()=>edita(d))))}}
+    $('lDisp').replaceChildren(...nos)}
+  $('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
   if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},a.ip)));
   $('busca').disabled=est.procurando;
   $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 20 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN.';
   $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg}
+
+/* voz */
+const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,ouviu='';
+const fs=t=>{$('fSit').textContent=t};
+const semMic='Este navegador não escuta voz. Toque no campo abaixo e use o microfone do teclado, ou abra o controle no Chrome.';
+async function pede(t){fs('Fazendo…');$('fTxt').textContent='“'+t+'”';
+  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify({texto:t})});const j=await r.json();
+    fs(r.ok?'Feito':'Não deu');$('fTxt').textContent=r.ok?j.aviso:j.erro;if(r.ok){vibra();$('cv').value=''}}
+  catch(e){fs('O programa parou. Abra o Termux e digite: controle')}le()}
+function para(){if(rec){const r=rec;rec=null;r.onend=r.onerror=r.onresult=null;try{r.abort()}catch(e){}}$('fala').classList.remove('ouve')}
+function escuta(){if(!Rec){fs(semMic);$('cv').focus();return}
+  if(rec){rec.stop();return}
+  ouviu='';let erro='';$('fTxt').textContent='';const r=rec=new Rec();r.lang='pt-BR';r.interimResults=true;r.maxAlternatives=1;
+  r.onstart=()=>{fs('Pode falar');$('fala').classList.add('ouve')};
+  r.onresult=e=>{ouviu=[...e.results].map(x=>x[0].transcript).join(' ').trim();$('fTxt').textContent=ouviu};
+  r.onerror=e=>{erro=e.error};
+  r.onend=()=>{rec=null;$('fala').classList.remove('ouve');
+    if(ouviu&&erro!=='aborted'){pede(ouviu);return}
+    fs({'not-allowed':'O microfone está bloqueado. Libere nas permissões do site, no cadeado do navegador.','service-not-allowed':semMic,'audio-capture':'Não achei o microfone.',network:'A voz precisa de internet.','language-not-supported':semMic}[erro]||'Não ouvi nada. Toque para falar de novo.')};
+  try{r.start();fs('Abrindo o microfone')}catch(e){rec=null;fs(semMic)}}
+$('mic').onclick=()=>{vibra();if(folha==='voz'){ir('');return}ir('voz');escuta()};
+$('fala').onclick=()=>{vibra();escuta()};
+$('fV').onsubmit=e=>{e.preventDefault();const v=$('cv').value.trim();if(!v){avisa('Escreva o pedido.');return}para();pede(v)};
 
 /* ar-condicionado */
 const MODOS={COOL:'Frio',HEAT:'Quente',FAN:'Ventilar',AIR_DRY:'Secar',AUTO:'Automático',AIR_CLEAN:'Purificar',ENERGY_SAVING:'Econômico',AROMA:'Aroma'};
@@ -1499,14 +1999,15 @@ const TX={
  negado:['A TV recusou a conexão','Toque em “Tentar de novo” e aceite o pedido que aparecer na tela da TV.'],
  desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
  ar:['Lendo o ar-condicionado','Falando com a LG.'],arErro:['Não consegui falar com o ar','']};
-function mostra(v){['espera','controle','numeros','apps','texto','ar','aparelhos','adicionar','conta','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+function mostra(v){['espera','controle','numeros','apps','texto','ar','aparelhos','editar','adicionar','conta','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
   const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
   $('nome').textContent=d?d.nome:'Controle LG';
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
   $('sit').textContent=est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
-  $('energia').hidden=!(s==='conectada'||s==='desligada'||arOk);$('engrenagem').hidden=false;
+  if(d&&d.comodo)$('sit').textContent=d.comodo+' · '+$('sit').textContent;
+  $('energia').hidden=!(s==='conectada'||s==='desligada'||arOk);$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
   pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();
   let v=folha;
   if(!v&&!est.ativo)v='adicionar';
@@ -1516,7 +2017,7 @@ function pinta(){if(!est||parado)return;
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
     est=n;if(parado){parado=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
   catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent='O programa parou';$('cP').textContent='Abra o Termux, digite controle e toque em Enter.';
-    $('nav').hidden=$('energia').hidden=$('engrenagem').hidden=$('cTentar').hidden=true;$('v-espera').querySelector('[data-ir]').hidden=true;mostra('espera')}}
+    $('nav').hidden=$('energia').hidden=$('mic').hidden=$('engrenagem').hidden=$('cTentar').hidden=true;$('v-espera').querySelector('[data-ir]').hidden=true;mostra('espera')}}
 let tm;(async function laco(){clearTimeout(tm);if(!document.hidden)await le();tm=setTimeout(laco,1000)})();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)le()});
 </script>
@@ -1556,6 +2057,11 @@ def texto_de(d, chave):
 class Servidor(ThreadingHTTPServer):
     daemon_threads = True
     gerente = None
+
+    def handle_error(self, request, client_address):
+        # A pagina fechou no meio de uma resposta: nada a fazer.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
 
 
 class Pedido(BaseHTTPRequestHandler):
@@ -1647,8 +2153,12 @@ class Pedido(BaseHTTPRequestHandler):
                 g.adicionar(texto_de(d, "ip"))
             elif c == "selecionar":
                 g.selecionar(texto_de(d, "id"))
-            elif c == "renomear":
-                g.renomear(texto_de(d, "id"), str(d.get("nome") or ""))
+            elif c == "falar":
+                aviso = g.voz.fazer(texto_de(d, "texto"))
+            elif c == "editar":
+                g.editar(texto_de(d, "id"), *(str(d.get(k) or "") for k in ("nome", "comodo", "casa")))
+            elif c == "casa":
+                g.ver_casa(str(d.get("nome") or ""))
             elif c == "remover":
                 g.remover(texto_de(d, "id"))
             elif c == "ajustes":

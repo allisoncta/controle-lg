@@ -15,9 +15,15 @@ python controle-lg.py
 
 Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atualizar o controle** nos ajustes.
 
+## O que faz
+
+- Várias TVs e ares, separados por cômodo e por casa.
+- Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
+- Botões, ordem, atalhos e cores ajustáveis na própria tela.
+
 ## Privacidade
 
-O token da LG, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório.
+O token da LG, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório. A voz é transformada em texto pelo serviço de voz do navegador.
 
 ## Créditos
 
