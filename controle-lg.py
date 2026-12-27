@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.16"
+VERSAO = "1.17"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -60,6 +60,7 @@ BOTOES = set(
     "LEFT RIGHT UP DOWN ENTER BACK EXIT HOME MENU INFO GUIDE LIST DASH MUTE "
     "VOLUMEUP VOLUMEDOWN CHANNELUP CHANNELDOWN RED GREEN YELLOW BLUE "
     "PLAY PAUSE STOP REWIND FASTFORWARD SAP CC "
+    "SEARCH INPUT_HUB LIVE_ZOOM RECORD FAVORITES FLASHBACK "
     "0 1 2 3 4 5 6 7 8 9".split()
 )
 
@@ -923,7 +924,7 @@ class TV:
         if self.situacao == "conectada" and not self._chamando.locked():
             self.alerta = ""
         return {"situacao": self.situacao, "motivo": self.motivo, "externo": self.externo, "volume": self.volume, "mudo": self.mudo,
-                "alerta": self.alerta,
+                "alerta": self.alerta, "modelo": self.cfg.get("modelo") or "",
                 "apps": self.apps, "entradas": self.entradas}
 
 
@@ -2357,7 +2358,7 @@ class Gerente:
             self.tvs[cfg["id"]] = nova_tv(cfg, self.cfg.salvar)
         self.selecionar("tv:" + cfg["id"])
 
-    def editar(self, ident, nome, comodo, casa):
+    def editar(self, ident, nome, comodo, casa, modelo=None):
         d = self._dados(ident)
         nome, comodo, casa = (" ".join(x.split())[:40] for x in (nome, comodo, casa))
         if not d:
@@ -2372,6 +2373,8 @@ class Gerente:
                 if o.get("casa", "").casefold() == casa.casefold():
                     casa = o.get("casa", "")
         d.update(nome=nome, comodo=comodo, casa=casa)
+        if modelo is not None and ident.startswith("tv:") and d.get("marca") != "roku":
+            d["modelo"] = "original" if modelo == "original" else ""
         self.cfg.casa = casa
         self.cfg.salvar()
 
@@ -2441,7 +2444,7 @@ class Gerente:
                     "casa": d.get("casa", "")}
         return {
             "versao": VERSAO, "ativo": ativo, "tipo": tipo,
-            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
+            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], modelo=None if t.get("marca") == "roku" else t.get("modelo") or "", info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
                          + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
                             for a in self.cfg.ares]
@@ -3160,6 +3163,20 @@ main>section.meio{margin:auto 0}
 .canto{position:absolute;width:64px;height:58px;min-height:0;padding:0;background:none;font-size:12px;color:var(--txt2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;z-index:1}
 .canto svg{color:var(--txt)}.canto[aria-pressed=true],.canto[aria-pressed=true] svg{color:var(--cor)}#mudo[aria-pressed=true],#mudo[aria-pressed=true] svg{color:var(--verm)}
 .k1{left:-6px;top:-4px}.k2{right:-6px;top:-4px}.k3{left:-6px;bottom:-4px}.k4{right:-6px;bottom:-4px}
+main>#v-original{gap:0;flex:none}
+.rem{background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);border-radius:34px;padding:16px 14px 20px;display:grid;gap:12px}
+.rem button{min-height:calc(46px*var(--k));min-width:0;padding:0 2px;border-radius:12px;font-size:14px;font-weight:600;line-height:1.1;display:grid;place-items:center;text-align:center}
+.rem .l{gap:8px 10px}.rem .dig button{font-size:24px}.rem .dig .pal{font-size:14px}
+.rem .ponta{display:flex;justify-content:space-between}.rem .ponta button{width:calc(52px*var(--k));min-height:calc(52px*var(--k));border-radius:50%}
+.rem #oPw{background:var(--verm);color:#17191c}.rem #oPw:active{filter:brightness(.85)}
+.rem .meia{grid-template-rows:repeat(3,1fr)}.rem .meia .col{grid-row:1/4;border-radius:16px}.rem .meia .col:first-child{grid-column:1}.rem .meia .col:last-child{grid-column:3}
+.rem .meia>button{grid-column:2}.rem .col button{border-radius:0;min-height:calc(44px*var(--k))}.rem .col span{font-weight:600;color:var(--txt);text-align:center;font-size:14px}
+.rem .claro{background:var(--txt);color:#17191c}.rem .claro:active,.rem .claro.ap{background:var(--txt2)}
+.rem .seta button{min-height:calc(54px*var(--k))}.rem .ps svg{fill:currentColor}
+.rem .cores4 button{min-height:calc(38px*var(--k))}.rem .cores4 button:active,.rem .cores4 button.ap{filter:brightness(.8)}
+.rem .mudoB[aria-pressed=true]{color:var(--verm)}
+@media(max-width:300px){.rem{padding:14px 8px 18px}.rem button,.rem .dig .pal,.rem .col span{font-size:12px}.rem .l{gap:8px 6px}}
+nav.tres{grid-template-columns:repeat(3,1fr)}
 #base{flex:none}#base button{border-radius:999px;background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);min-height:calc(56px*var(--k));display:flex;align-items:center;justify-content:center;gap:10px}
 #base button:active,#base button.ap{background:var(--tecla2)}
 .disco button{position:absolute;background:none;border-radius:0;display:grid;place-items:center;padding:0;min-height:0}
@@ -3271,6 +3288,13 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <symbol id="i-ava" viewBox="0 0 24 24"><path d="M3 6v12l9-6zM12 6v12l9-6z"/></symbol>
 <symbol id="i-olho" viewBox="0 0 24 24"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
 <symbol id="i-olhox" viewBox="0 0 24 24"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12zM4 4l16 16"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-lupa" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5.5 5.5"/></symbol>
+<symbol id="i-eng" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.4"/><circle cx="12" cy="12" r="2.2"/><path stroke-width="3.2" stroke-linecap="butt" d="M12 5.6V2.4M12 18.4v3.2M5.6 12H2.4M18.4 12h3.2M7.5 7.5 5.2 5.2M16.5 16.5l2.3 2.3M16.5 7.5l2.3-2.3M7.5 16.5l-2.3 2.3"/></symbol>
+<symbol id="i-su" viewBox="0 0 24 24"><path d="m12 7 7 10H5z"/></symbol>
+<symbol id="i-sd" viewBox="0 0 24 24"><path d="m12 17 7-10H5z"/></symbol>
+<symbol id="i-se" viewBox="0 0 24 24"><path d="m7 12 10-7v14z"/></symbol>
+<symbol id="i-sr" viewBox="0 0 24 24"><path d="m17 12-10-7v14z"/></symbol>
+<symbol id="i-quad" viewBox="0 0 24 24"><path d="M7 7h10v10H7z"/></symbol>
 <symbol id="i-lapis" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18z"/></symbol>
 </svg>
 
@@ -3327,6 +3351,23 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div data-bloco="atalhos" id="atalhos"></div>
 </div>
 
+<section id="v-original" hidden>
+<div class="rem">
+<div class="ponta"><button id="oPw" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button><button id="oTv" aria-label="TV ao vivo">TV</button></div>
+<div class="l c4"><button data-b="CC" aria-label="Legendas">CC/SUB</button><button data-b="MENU" aria-label="Configurações"><svg><use href="#i-eng"/></svg></button><button data-b="SEARCH" aria-label="Pesquisar"><svg><use href="#i-lupa"/></svg></button><button data-b="INPUT_HUB" aria-label="Entradas"><svg><use href="#i-ent"/></svg></button></div>
+<div class="l c3 dig"><button data-b="1">1</button><button data-b="2">2</button><button data-b="3">3</button><button data-b="4">4</button><button data-b="5">5</button><button data-b="6">6</button><button data-b="7">7</button><button data-b="8">8</button><button data-b="9">9</button><button data-b="LIST" class="pal" aria-label="Lista de canais">LIST</button><button data-b="0">0</button><button data-b="FLASHBACK" class="pal" aria-label="Canal anterior visto">Q.VIEW</button></div>
+<div class="l c3 meia">
+<div class="col"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-mais"/></svg></button><span class="vol">Volume</span><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-menos"/></svg></button></div>
+<button data-b="FAVORITES" aria-label="Favoritos">FAV</button><button data-b="INFO" aria-label="Informações">INFO</button><button data-b="MUTE" class="mudoB" aria-pressed="false" aria-label="Sem som"><svg><use href="#i-mudo"/></svg></button>
+<div class="col"><button data-b="CHANNELUP" data-rep aria-label="Próximo canal"><svg><use href="#i-u"/></svg></button><span>CH<br>PAGE</span><button data-b="CHANNELDOWN" data-rep aria-label="Canal anterior"><svg><use href="#i-d"/></svg></button></div>
+</div>
+<div class="l c3"><button class="claro" data-o="netflix">Netflix</button><button data-b="HOME" class="claro" aria-label="Início"><svg><use href="#i-casa"/></svg></button><button class="claro" data-o="prime video">Prime<br>Video</button></div>
+<div class="l c3 seta ps"><button data-b="GUIDE" aria-label="Guia">GUIDE</button><button data-b="UP" data-rep aria-label="Para cima"><svg><use href="#i-su"/></svg></button><button data-b="LIVE_ZOOM">LIVE<br>ZOOM</button><button data-b="LEFT" data-rep aria-label="Para a esquerda"><svg><use href="#i-se"/></svg></button><button data-b="ENTER">OK</button><button data-b="RIGHT" data-rep aria-label="Para a direita"><svg><use href="#i-sr"/></svg></button><button data-b="BACK" aria-label="Voltar">BACK</button><button data-b="DOWN" data-rep aria-label="Para baixo"><svg><use href="#i-sd"/></svg></button><button data-b="EXIT" aria-label="Sair">EXIT</button></div>
+<div class="l c3 ps"><button data-b="SAP" aria-label="Idioma do áudio">SAP/✱</button><button data-b="RECORD" aria-label="Gravar">REC/✱</button><button data-b="STOP" aria-label="Parar"><svg><use href="#i-quad"/></svg></button></div>
+<div class="l c4 ps"><button data-b="REWIND" aria-label="Retroceder"><svg><use href="#i-rec"/></svg></button><button data-b="PLAY" aria-label="Tocar"><svg><use href="#i-play"/></svg></button><button data-b="PAUSE" aria-label="Pausar"><svg><use href="#i-pausa"/></svg></button><button data-b="FASTFORWARD" aria-label="Avançar"><svg><use href="#i-ava"/></svg></button></div>
+<div class="l c4 cores4"><button data-b="RED" style="background:#ff6157" aria-label="Botão vermelho"></button><button data-b="GREEN" style="background:#3fb984" aria-label="Botão verde"></button><button data-b="YELLOW" style="background:#f3cc3a" aria-label="Botão amarelo"></button><button data-b="BLUE" style="background:#6fa0f0" aria-label="Botão azul"></button></div>
+</div>
+</section>
 <section id="v-numeros" hidden></section>
 <section id="v-apps" hidden>
 <div class="topo"><button class="red volta" aria-label="Voltar ao controle"><svg><use href="#i-e"/></svg></button><h1>Apps</h1></div>
@@ -3396,6 +3437,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <label for="nc" style="margin-top:8px">Cômodo</label><input type="text" id="nc" maxlength="40" autocomplete="off" placeholder="Sala"><div id="sC" class="sug"></div>
 <label for="nk" style="margin-top:8px">Casa</label><input type="text" id="nk" maxlength="40" autocomplete="off" placeholder="Minha casa"><div id="sK" class="sug"></div>
 <p class="dica">Preencha a casa só se você usa o controle em mais de um lugar.</p>
+<div id="mBox" class="lista"><b style="font-weight:400;margin-top:8px" id="mTit">Modelo do controle</b><div id="mCtl" class="chips" role="group" aria-labelledby="mTit" style="grid-template-columns:1fr 1fr"><button type="button" data-mod="">Simples</button><button type="button" data-mod="original">Igual ao da TV</button></div></div>
 <button class="pri">Salvar</button><button type="button" id="tira">Tirar da lista</button></form>
 </section>
 
@@ -3478,7 +3520,7 @@ const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p
 let seg=null;
 const solta=()=>{if(seg){clearTimeout(seg.t);seg.b.classList.remove('ap');seg=null}};
 document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-b]');if(!b||e.button)return;solta();
-  const s=seg={b,t:0,espera:!!b.closest('#paineis')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
+  const s=seg={b,t:0,espera:!!b.closest('#paineis,#v-original')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
   if('rep' in b.dataset){const vai=async()=>{if(seg!==s)return;const ok=await s.faz();if(ok&&seg===s)s.t=setTimeout(vai,130)};s.t=setTimeout(vai,420)}});
 window.addEventListener('pointerup',()=>{if(seg&&seg.espera)seg.faz()});
 ['pointerup','pointercancel','blur'].forEach(n=>window.addEventListener(n,solta));
@@ -3486,9 +3528,9 @@ document.addEventListener('pointerout',e=>{if(seg&&e.target.closest('[data-b]')=
 document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-b],#area'))e.preventDefault()});
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
   if(b.dataset.b){if(e.detail===0)manda('botao',{nome:b.dataset.b});return}
-  if('aba' in b.dataset){vibra();aba=b.dataset.aba;folha='';pinta();document.querySelector('main').scrollTop=0}
+  if('aba' in b.dataset){vibra();aba=b.dataset.aba;folha='';pinta();topo()}
   if('ir' in b.dataset)ir(b.dataset.ir)});
-function ir(f){if(f!==folha){para();escondeTudo()}folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
+function ir(f){if(f!==folha){para();escondeTudo()}folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();topo()}
 
 function modo(p){$('disco').hidden=p;$('area').hidden=!p;const b=$('mToque');b.setAttribute('aria-pressed',p);b.innerHTML=icone(p?'setas':'toque')+'<span>'+(p?'Setas':'Toque')+'</span>'}
 $('mToque').onclick=()=>{vibra();modo($('area').hidden)};
@@ -3521,7 +3563,7 @@ const ajusta=d=>manda('ajustes',d).then(le);
 /* voltar: um passo de cada vez, pela seta ou pelo botao do celular */
 const emAba=()=>!folha&&aba!=='controle'&&!!est.tv&&est.tv.situacao==='conectada';
 const noInicio=()=>folha==='aparelhos'||!est||!est.aparelhos.length;
-function volta(){if(noInicio())return;if(folha==='ajustes')ir(antesAj);else if(folha==='voz')ir('');else if(folha)ir('aparelhos');else if(emAba()){aba='controle';pinta();document.querySelector('main').scrollTop=0;$('paineis').scrollLeft=ondePainel}else ir('aparelhos')}
+function volta(){if(noInicio())return;if(folha==='ajustes')ir(antesAj);else if(folha==='voz')ir('');else if(folha)ir('aparelhos');else if(emAba()){aba='controle';pinta();topo();$('paineis').scrollLeft=ondePainel}else ir('aparelhos')}
 let ignora=false;
 function guarda(){const g=!!(history.state&&history.state.g);if(!noInicio()&&!g)history.pushState({g:1},'');else if(noInicio()&&g&&!ignora){ignora=true;history.back()}}
 if(history.state)history.replaceState(null,'');
@@ -3531,17 +3573,27 @@ $('troca').onclick=()=>{if(!noInicio()||folha!=='aparelhos'){vibra();volta()}};
 const saiAj=()=>{vibra();ir(antesAj)};$('voltaAj').onclick=saiAj;
 $('engrenagem').onclick=()=>{if(folha==='ajustes'){saiAj();return}vibra();antesAj=folha==='aparelhos'?folha:'';ir('ajustes')};
 $('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
+/* modelo com os mesmos botoes do controle da TV */
+const original=()=>!!est&&!!est.tv&&est.tv.modelo==='original';
+$('oPw').onclick=()=>$('energia').onclick();$('oTv').onclick=()=>{vibra();manda('app',{id:'com.webos.app.livetv'})};
+$$('[data-o]').forEach(b=>b.onclick=()=>{vibra();const a=apps().find(x=>x.nome.trim().toLowerCase().includes(b.dataset.o));a?manda('app',{id:a.id}):avisa('Esse aplicativo não está nesta TV.')});
+let modEd='';const pintaMod=()=>$$('[data-mod]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mod===modEd));
+$$('[data-mod]').forEach(b=>b.onclick=()=>{vibra();modEd=b.dataset.mod;pintaMod()});
+/* ele e comprido: volta para a altura em que voce estava */
+function topo(){document.querySelector('main').scrollTop=$('v-original').hidden?0:altura}
+let altura=0;try{altura=+localStorage.getItem('altura')||0}catch(e){}
+document.querySelector('main').addEventListener('scroll',e=>{if($('v-original').hidden)return;altura=e.target.scrollTop;try{localStorage.setItem('altura',altura)}catch(e){}},{passive:true});
 $('cTentar').onclick=()=>manda('tentar').then(le);
 $('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
 $('busca').onclick=()=>manda('procurar').then(le);
 $('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
 $('fT').onsubmit=async e=>{e.preventDefault();const v=$('tx').value;if(!v){avisa('Escreva algo antes de enviar.');return}if(await manda('texto',{texto:v}))$('tx').value=''};
 $('apaga').onclick=()=>manda('apagar',{n:1});$('conf').onclick=()=>manda('confirmar');
-$('fNome').onsubmit=async e=>{e.preventDefault();if(await manda('editar',{id:editando,nome:$('nn').value,comodo:$('nc').value,casa:$('nk').value}))folha='aparelhos';le()};
+$('fNome').onsubmit=async e=>{e.preventDefault();if(await manda('editar',{id:editando,nome:$('nn').value,comodo:$('nc').value,casa:$('nk').value,modelo:modEd}))folha='aparelhos';le()};
 $('tira').onclick=async()=>{if(await manda('remover',{id:editando}))folha='aparelhos';le()};
 const unicos=l=>[...new Set(l.filter(Boolean))];
 function sugere(el,campo,l){$(el).replaceChildren(...l.map(n=>{const b=document.createElement('button');b.type='button';b.textContent=n;b.onclick=()=>{vibra();$(campo).value=n};return b}))}
-function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=d.comodo;$('nk').value=d.casa;$('tira').hidden=d.id.startsWith('ar:');
+function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=d.comodo;$('nk').value=d.casa;modEd=d.modelo||'';pintaMod();$('mBox').hidden=d.modelo==null;$('tira').hidden=d.id.startsWith('ar:');
   const a=est.aparelhos,usados=unicos(a.map(x=>x.comodo));sugere('sC','nc',[...usados,...['Sala','Quarto','Cozinha','Escritório'].filter(c=>!usados.some(u=>u.toLowerCase()===c.toLowerCase()))].slice(0,8));sugere('sK','nk',unicos(a.map(x=>x.casa)))}
 $('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
   $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
@@ -3592,11 +3644,11 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
     if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
     $('lEnt').replaceChildren(...(rk?[]:[bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'}))]),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
     const T=[...favs().map(a=>{const b=bt(a.nome,abre(a),'',rk?'tile rk':'tile');b.setAttribute('aria-label',a.nome);if(a.cor)b.style.background=a.cor;
-      if(a.icone){const g=new Image();g.alt='';g.draggable=false;g.onerror=()=>g.remove();g.src='/api/icone?tv='+encodeURIComponent(est.ativo.slice(3))+'&app='+encodeURIComponent(a.id);b.append(g)}return b}),bt('Todos',()=>{aba='apps';folha='';pinta();document.querySelector('main').scrollTop=0;if(!$('hEnt').hidden)$('hApp').scrollIntoView()},'','tile')];
+      if(a.icone){const g=new Image();g.alt='';g.draggable=false;g.onerror=()=>g.remove();g.src='/api/icone?tv='+encodeURIComponent(est.ativo.slice(3))+'&app='+encodeURIComponent(a.id);b.append(g)}return b}),bt('Todos',()=>{aba='apps';folha='';pinta();topo();if(!$('hEnt').hidden)$('hApp').scrollIntoView()},'','tile')];
     const pg=[];while(T.length){const d=document.createElement('div');d.className='pagina tiles';d.append(...T.splice(0,8));pg.push(d)}$('atalhos').replaceChildren(...pg);marcas.pag=''}
   if(mudou('dev',est.ativo))$('paineis').scrollLeft=ondePainel=0;pontos();
   const tv=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;$$('.vol').forEach(e=>e.textContent=tv);
-  $('mudo').setAttribute('aria-pressed',!!t.mudo)}
+  $('mudo').setAttribute('aria-pressed',!!t.mudo);$$('.mudoB').forEach(b=>b.setAttribute('aria-pressed',!!t.mudo))}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
   $('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
   $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.'}
@@ -3699,7 +3751,7 @@ const TX={
  desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
  semRoku:['Roku fora do Wi-Fi','Confira se ele está ligado na tomada e se o celular está no mesmo Wi-Fi que ele. A conexão volta sozinha.'],
  ar:['Lendo o ar-condicionado','Leva alguns segundos.'],arErro:['Não consegui falar com o ar','']};
-function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle','numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle','original','numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
   const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto,luz=est.tipo==='ir'&&!!est.ir;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
@@ -3715,8 +3767,10 @@ function pinta(){if(!est||parado)return;
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle de Casa';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
   if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'&&!est.tv.energia?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
-  mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
-  $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
+  const org=original(),era=$('v-original').hidden;if(org&&v==='numeros')v=aba='controle';if(org&&v==='controle'){v='original';$('energia').hidden=true}
+  $('nav').querySelector('[data-aba=numeros]').hidden=org;$('nav').classList.toggle('tres',org);
+  mostra(v);$('nav').hidden=s!=='conectada'||!!folha;if(v==='original'&&era)topo();
+  $$('nav button').forEach(b=>b.dataset.aba===(v==='original'?'controle':v)?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
     est=n;if(parado){parado=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
   catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent='O programa parou';$('cP').textContent='Abra o Termux, digite controle e toque em Enter.';
@@ -3895,7 +3949,7 @@ class Pedido(BaseHTTPRequestHandler):
                     fim = g.conta(g.ar()).marcar(g.ar(), acao, d.get("em"), d.get("relogio"), d.get("agora"))
                     aviso = "O ar %s às %s" % ("liga" if acao == "ligar" else "desliga", relogio(fim))
             elif c == "editar":
-                g.editar(texto_de(d, "id"), *(str(d.get(k) or "") for k in ("nome", "comodo", "casa")))
+                g.editar(texto_de(d, "id"), *(str(d.get(k) or "") for k in ("nome", "comodo", "casa")), modelo=d.get("modelo"))
             elif c == "casa":
                 g.ver_casa(str(d.get("nome") or ""))
             elif c == "remover":
