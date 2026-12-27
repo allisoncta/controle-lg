@@ -1,6 +1,6 @@
 # Controle LG
 
-Controle remoto pelo celular para TVs LG (webOS), Roku e ar-condicionado LG (ThinQ). Roda no Termux, no Android, em um arquivo só.
+Controle remoto pelo celular para TVs LG (webOS), Roku e ar-condicionado LG (ThinQ) e Hisense (ConnectLife). Roda no Termux, no Android, em um arquivo só.
 
 ## Instalar
 
@@ -18,14 +18,16 @@ Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atual
 ## O que faz
 
 - Várias TVs, Roku e ares, separados por cômodo e por casa.
+- Tela inicial com microfone que vale para qualquer aparelho.
 - Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
 - Horário para o ar LG ligar ou desligar, gravado no próprio ar, quando o modelo aceita.
-- Botões, ordem, atalhos e cores ajustáveis na própria tela.
+- Painéis que passam para o lado: volume e mídia, canal, apps.
+- Ordem, atalhos e cores ajustáveis na própria tela.
 
 ## Privacidade
 
-O token da LG, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório. A voz é transformada em texto pelo serviço de voz do navegador.
+O token da LG, o acesso da Hisense, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório. A voz é transformada em texto pelo serviço de voz do navegador.
 
 ## Créditos
 
-O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0.
+O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense segue o HomeAssistantPlugin, publicado pela Hisense (licença MIT).

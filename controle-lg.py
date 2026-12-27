@@ -17,6 +17,11 @@ como o aiowebostv (licenca Apache 2.0).
 """
 
 import base64
+import email.utils
+import hashlib
+import hmac
+import html
+import http.client
 import ipaddress
 import json
 import os
@@ -39,7 +44,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.6"
+VERSAO = "1.7"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -360,13 +365,13 @@ def acordar(macs, ip):
 # ---------------------------------------------------------- Configuracao
 
 AJUSTES_PADRAO = {
-    "blocos": ["direcional", "acoes", "volume", "atalhos"],
+    "blocos": ["midia", "volume", "atalhos"],
     "favoritos": None,          # None = escolhe os apps mais comuns sozinho
     "cor": "areia",
     "grande": False,
     "vibrar": True,
 }
-BLOCOS = ("direcional", "acoes", "volume", "atalhos", "midia", "cores", "numeros")
+BLOCOS = ("volume", "atalhos", "midia", "cores", "numeros")
 CORES = ("areia", "azul", "verde", "laranja", "rosa")
 
 
@@ -386,9 +391,13 @@ class Config:
         self.tvs = [t for t in d.get("tvs", []) if t.get("ip") and t.get("id")]
         self.ativo = d.get("ativo")
         self.lg = d.get("lg") or {}
+        self.hs = d.get("hisense") or {}
         self.ares = d.get("ares") or []
         self.casa = d.get("casa") or ""     # casa mostrada na lista de aparelhos
         self.ajustes = dict(AJUSTES_PADRAO, **(d.get("ajustes") or {}))
+        b = self.ajustes["blocos"]
+        if "direcional" in b or "acoes" in b:       # ate a 1.6 as setas tambem eram um bloco
+            self.ajustes["blocos"] = ["midia"] + [x for x in b if x in BLOCOS and x != "midia"]
 
     def salvar(self):
         with self.trava:
@@ -397,7 +406,7 @@ class Config:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"tvs": self.tvs, "ativo": self.ativo, "lg": self.lg,
-                           "ares": self.ares, "casa": self.casa,
+                           "hisense": self.hs, "ares": self.ares, "casa": self.casa,
                            "ajustes": self.ajustes},
                           f, ensure_ascii=False, indent=1)
             os.replace(tmp, ARQ_CONFIG)
@@ -428,6 +437,32 @@ class Config:
 
 # --------------------------------------------------------------------- TV
 
+_icones_lidos = {}
+
+
+def baixar_icone(url):
+    """(dados, tipo) de uma imagem da TV, ou None. Guarda na memoria."""
+    if url in _icones_lidos:
+        return _icones_lidos[url]
+    sem_certificado = ssl.create_default_context()      # a TV usa um certificado proprio
+    sem_certificado.check_hostname = False
+    sem_certificado.verify_mode = ssl.CERT_NONE
+    r = None
+    try:
+        with urllib.request.urlopen(url, timeout=6, context=sem_certificado) as f:
+            b = f.read(1500001)
+    except (OSError, ValueError):
+        return None                                     # tenta de novo na proxima vez
+    for inicio, tipo in ((b"\x89PNG", "image/png"), (b"\xff\xd8", "image/jpeg"),
+                         (b"GIF8", "image/gif"), (b"RIFF", "image/webp")):
+        if b.startswith(inicio) and len(b) <= 1500000:
+            r = (b, tipo)
+    if len(_icones_lidos) > 150:
+        _icones_lidos.clear()
+    _icones_lidos[url] = r
+    return r
+
+
 class TV:
     """Uma TV. So a TV escolhida na tela fica conectada."""
 
@@ -437,6 +472,7 @@ class TV:
         self.situacao = "conectando"   # conectando, autorizar, negado, conectada, desligada
         self.motivo = ""               # o que a TV respondeu ao recusar
         self.apps = []
+        self._icones = {}
         self.entradas = []
         self.volume = None
         self.mudo = False
@@ -481,6 +517,12 @@ class TV:
                 self._desligar_conexao()
             if self.ativa.is_set():
                 self._acordar_laco.wait(pausa)
+
+    def icone(self, app):
+        if not any(a["id"] == app for a in self.apps):
+            return None
+        return baixar_icone("http://%s:%d/query/icon/%s" % (
+            self.cfg["ip"], PORTA_ROKU, urllib.parse.quote(app, safe="")))
 
     def ativar(self):
         if not self.ativa.is_set():
@@ -653,8 +695,12 @@ class TV:
 
         def apps():
             lista = self.pedir("com.webos.applicationManager/listLaunchPoints")["launchPoints"]
-            self.apps = [{"id": a["id"], "nome": a.get("title") or a["id"]}
-                         for a in lista if a.get("id")]
+            lista = [a for a in lista if a.get("id")]
+            self._icones = {a["id"]: str(a.get("mediumLargeIcon") or a.get("largeIcon") or a.get("icon") or "")
+                            for a in lista}
+            cor = lambda a: a["iconColor"] if re.fullmatch(r"#[0-9a-fA-F]{6}", str(a.get("iconColor"))) else ""
+            self.apps = [{"id": a["id"], "nome": a.get("title") or a["id"], "cor": cor(a),
+                          "icone": self._icones[a["id"]].startswith("http")} for a in lista]
 
         def entradas():
             lista = self.pedir("tv/getExternalInputList")["devices"]
@@ -782,6 +828,13 @@ class TV:
         self._acordar_laco.set()
         return "Pedi para a TV ligar"
 
+    def icone(self, app):
+        """Desenho do app, buscado na propria TV."""
+        u = urllib.parse.urlsplit(self._icones.get(app, ""))
+        if u.scheme not in ("http", "https") or u.hostname != self.cfg["ip"]:
+            return None
+        return baixar_icone(u.geturl())
+
     def estado(self):
         return {"situacao": self.situacao, "motivo": self.motivo, "externo": self.externo, "volume": self.volume, "mudo": self.mudo,
                 "apps": self.apps, "entradas": self.entradas}
@@ -867,7 +920,7 @@ class Roku:
             raiz = ElementTree.fromstring(self._http("GET", "query/apps"))
         except (Falha, ElementTree.ParseError):
             return
-        lista = [{"id": a.get("id"), "nome": (a.text or a.get("id")).strip()}
+        lista = [{"id": a.get("id"), "nome": (a.text or a.get("id")).strip(), "icone": True}
                  for a in raiz.iter("app") if a.get("id")]
         self.entradas = [dict(a, ligada=False) for a in lista if a["id"].startswith("tvinput.")]
         self.apps = [a for a in lista if not a["id"].startswith("tvinput.")]
@@ -884,6 +937,12 @@ class Roku:
                     self.cfg["ip"] = a["ip"]
                     self._salvar()
                     self._ja.set()
+
+    def icone(self, app):
+        if not any(a["id"] == app for a in self.apps):
+            return None
+        return baixar_icone("http://%s:%d/query/icon/%s" % (
+            self.cfg["ip"], PORTA_ROKU, urllib.parse.quote(app, safe="")))
 
     def ativar(self):
         if not self.ativa.is_set():
@@ -980,6 +1039,19 @@ LG_ERROS = {
 }
 
 
+def juntar_ares(cfg, marca, novos):
+    """Troca os ares de uma marca pelos da conta, mantendo nome, comodo e casa."""
+    antes = {a["id"]: a for a in cfg.ares if a.get("marca", "") == marca}
+    prontos = []
+    for a in novos:
+        a = dict(a, casa=cfg.casa)
+        a.update({k: v for k, v in antes.get(a["id"], {}).items() if k in ("nome", "comodo", "casa")})
+        if marca:
+            a["marca"] = marca
+        prontos.append(a)
+    cfg.ares = [a for a in cfg.ares if a.get("marca", "") != marca] + prontos
+
+
 class ContaLG:
     """Fala com a API oficial da LG. Precisa de internet."""
 
@@ -1031,12 +1103,7 @@ class ContaLG:
         if not ares:
             raise Falha("A conta conectou, mas não tem ar-condicionado LG nela.")
         self.cfg.lg = {"token": token, "cliente": cliente}
-        antes = {a["id"]: a for a in self.cfg.ares}
-        self.cfg.ares = [dict(a, casa=self.cfg.casa, **{
-            k: v for k, v in antes.get(a["id"], {}).items() if k in ("comodo",)}) for a in ares]
-        for a in self.cfg.ares:
-            for k in ("nome", "casa"):
-                a[k] = antes.get(a["id"], a).get(k, a[k])
+        juntar_ares(self.cfg, "", ares)
         self._perfis.clear()
         self.erro = None
         self.cfg.salvar()
@@ -1051,7 +1118,8 @@ class ContaLG:
         return ares
 
     def sair(self):
-        self.cfg.lg, self.cfg.ares = {}, []
+        self.cfg.lg = {}
+        juntar_ares(self.cfg, "", [])
         self._perfis.clear()
         self._estados.clear()
         self.cfg.salvar()
@@ -1315,6 +1383,305 @@ class ContaLG:
             self._lidos[ident] = time.time() - 55
 
 
+# --------------------------------------- Ar-condicionado Hisense (ConnectLife)
+
+# Acesso que a propria Hisense publicou para programas de casa inteligente
+# (github.com/Connectlife-LLC/HomeAssistantPlugin, licenca MIT). O login e feito
+# na pagina dela; a senha nunca passa por este programa.
+HS_ID = "9793620883275788"
+HS_SEGREDO = "7h1m3gZVlILyBvIFBNmzXwoFYLhkGqG9NQd2jBzuZCqJKCTyCtYwQtXi4tVBjg9B"
+HS_LOGIN = os.environ.get("CONTROLE_HS_LOGIN", "https://oauth.hijuconn.com")
+HS_API = os.environ.get("CONTROLE_HS_API", "https://juapi-3rd.hijuconn.com")
+HS_VOLTA = "https://my.home-assistant.io/redirect/oauth"
+HS_MODOS = {"0": "FAN", "1": "HEAT", "2": "COOL", "3": "AIR_DRY", "4": "AUTO"}
+HS_VENTOS = {"0": "AUTO", "5": "LOW", "6": "LOW_MID", "7": "MID", "8": "MID_HIGH", "9": "HIGH"}
+HS_CHAVES = {"vertical": "t_up_down", "lados": "t_left_right", "economia": "t_eco",
+             "silencio": "t_fan_mute", "rapido": "t_super", "dormir": "t_sleep"}
+HS_ENTRAR = "A Hisense pediu para entrar de novo. Abra a lista de aparelhos e toque em Conta Hisense."
+
+
+class ContaHisense:
+    """Fala com a nuvem da Hisense. Mesmos metodos da ContaLG. Precisa de internet."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.erro = None
+        self._estados = {}      # id -> propriedades, tudo em texto
+        self._fora = set()      # ares sem Wi-Fi
+        self._valores = {}      # (tipo, recurso) -> {propriedade: valores aceitos}
+        self._lido = 0
+        self._pedido = ("", 0)  # login em andamento: (codigo de seguranca, hora)
+        self._trava = threading.Lock()
+        self._trava_token = threading.RLock()
+
+    # login --------------------------------------------------------------
+    def endereco_login(self):
+        self._pedido = (uuid.uuid4().hex, time.time())
+        return HS_LOGIN + "/login?" + urllib.parse.urlencode({
+            "response_type": "code", "client_id": HS_ID, "redirect_uri": HS_VOLTA,
+            "state": self._pedido[0]})
+
+    def conectar(self, link):
+        """Termina o login com o endereco para onde a pagina da Hisense voltou."""
+        for _ in range(3):                  # o codigo pode vir dentro de outro endereco
+            codigo = re.search(r"[?&]code=([^&#\s]+)", link)
+            estado = re.search(r"[?&]state=([^&#\s]+)", link)
+            if codigo and estado:
+                break
+            link = urllib.parse.unquote(link)
+        if not codigo or not estado:
+            raise Falha("Esse link não é o do login. Copie o endereço da página que abriu depois de entrar.")
+        esperado, hora = self._pedido
+        if not esperado or urllib.parse.unquote(estado[1]) != esperado or time.time() - hora > 1800:
+            raise Falha("Esse link é de uma tentativa antiga. Toque em Entrar na conta e faça de novo.")
+        self._guardar(self._token({"grant_type": "authorization_code",
+                                   "code": urllib.parse.unquote(codigo[1])}), nova=True)
+        self._pedido = ("", 0)
+        try:
+            ares = self._listar()
+            if not ares:
+                raise Falha("A conta entrou, mas não tem ar-condicionado nela.")
+            for a in ares:
+                try:
+                    self._aceitos(a)
+                except Falha:
+                    pass                    # sem a lista, vale o que o ar informa
+        except Falha:
+            self.cfg.hs = {}
+            raise
+        juntar_ares(self.cfg, "hisense", ares)
+        self.erro = None
+        self.cfg.salvar()
+        return "ar:" + ares[0]["id"]
+
+    def sair(self):
+        self.cfg.hs = {}
+        juntar_ares(self.cfg, "hisense", [])
+        self._estados.clear()
+        self.cfg.salvar()
+
+    def _token(self, dados):
+        dados = dict(dados, client_id=HS_ID, client_secret=HS_SEGREDO, redirect_uri=HS_VOLTA)
+        req = urllib.request.Request(HS_LOGIN + "/oauth/token", urllib.parse.urlencode(dados).encode(),
+                                     {"User-Agent": "controle-lg", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                t = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:
+                raise Falha(HS_ENTRAR)
+            raise Falha("A Hisense está fora do ar agora. Tente mais tarde.")
+        except (OSError, ValueError):
+            raise Falha("Não consegui falar com a Hisense. Confira a internet do celular.")
+        if not isinstance(t, dict) or not t.get("access_token"):
+            raise Falha(HS_ENTRAR)
+        return t
+
+    def _guardar(self, t, nova=False):
+        antes = {} if nova else self.cfg.hs
+        try:
+            dura = int(t.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            dura = 3600
+        self.cfg.hs = {"token": t["access_token"], "renova": t.get("refresh_token") or antes.get("renova", ""),
+                       "vence": time.time() + dura - 120,
+                       "fonte": self.cfg.hs.get("fonte") or "td001002000" + uuid.uuid4().hex}
+        self.cfg.salvar()
+
+    def _acesso(self, recusado=None):
+        """Token valido, renovado quando vence ou quando a Hisense recusa o atual."""
+        with self._trava_token:
+            h = self.cfg.hs
+            if not h.get("token"):
+                raise Falha(HS_ENTRAR)
+            if h["token"] == recusado or time.time() >= h.get("vence", 0):
+                if not h.get("renova"):
+                    raise Falha(HS_ENTRAR)
+                self._guardar(self._token({"grant_type": "refresh_token", "refresh_token": h["renova"]}))
+            return self.cfg.hs["token"]
+
+    # pedidos ------------------------------------------------------------
+    def _http(self, metodo, caminho, dados=None, tentativa=0, recusado=None):
+        token = self._acesso(recusado)
+        corpo = dict(dados or {}, timeStamp=str(int(time.time() * 1000)), version="8.1", languageId="1",
+                     timezone="UTC", randStr=uuid.uuid4().hex, appId=HS_ID,
+                     sourceId=self.cfg.hs["fonte"], platformId=5)
+        # http.client em vez de urllib: mantem as maiusculas do cabecalho accessToken
+        base = urllib.parse.urlsplit(HS_API)
+        alvo, texto = base.path + caminho, ""
+        cab = {"User-Agent": "controle-lg", "Content-Type": "application/json", "hi-params-encrypt": HS_ID}
+        if metodo == "GET":
+            alvo += "?" + "&".join("%s=%s" % kv for kv in corpo.items())
+            cab["accessToken"] = token
+        else:
+            texto = json.dumps(dict(corpo, accessToken=token))
+        data = email.utils.formatdate(usegmt=True)
+        assinar = "%s\n%s %s\ndate: %s\nhi-params-encrypt: %s\n" % (HS_ID, metodo, alvo, data, HS_ID)
+        b64 = lambda b: base64.b64encode(b).decode()
+        cab.update({
+            "Date": data, "Digest": "SHA-256=" + b64(hashlib.sha256(texto.encode()).digest()),
+            "Authorization": 'Signature signature="%s", keyId="%s",algorithm="hmac-sha256", '
+                             'headers="@request-target date hi-params-encrypt"'
+                             % (b64(hmac.new(HS_SEGREDO.encode(), assinar.encode(), hashlib.sha256).digest()), HS_ID)})
+        Conexao = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+        con = Conexao(base.netloc, timeout=20)
+        try:
+            con.request(metodo, alvo, texto.encode() if texto else None, cab)
+            r = con.getresponse()
+            bruto, situacao = r.read(), r.status
+            resp = json.loads(bruto) if situacao == 200 else {}
+        except (OSError, ValueError, http.client.HTTPException):
+            raise Falha("Não consegui falar com a Hisense. Confira a internet do celular.")
+        finally:
+            con.close()
+        if situacao == 401 and tentativa < 1:
+            return self._http(metodo, caminho, dados, 1, token)
+        if situacao != 200 or not isinstance(resp, dict):
+            raise Falha("A Hisense recusou o pedido (resposta %s)." % situacao)
+        if isinstance(resp.get("response"), dict):
+            resp = resp["response"]
+        if str(resp.get("resultCode", 0)) == "0":
+            return resp
+        cod = str(resp.get("errorCode", resp.get("resultCode")))
+        if tentativa < 1 and cod in ("100026", "101005"):   # token recusado; pedido repetido
+            return self._http(metodo, caminho, dados, 1, token if cod == "100026" else None)
+        if cod == "100026":
+            raise Falha(HS_ENTRAR)
+        raise Falha("O ar não aceitou isso agora (código %s)." % cod)
+
+    def _listar(self):
+        """Le todos os aparelhos da conta de uma vez, ja com o estado de cada um."""
+        ares = []
+        for d in self._http("GET", "/clife-svc/pu/get_device_status_list").get("deviceList") or []:
+            e = d.get("statusList")
+            e = {k: str(v) for k, v in e.items()} if isinstance(e, dict) else {}
+            tipo, ident = str(d.get("deviceTypeCode")), str(d.get("deviceId") or "")
+            if tipo not in ("006", "008", "009") or not ident or not d.get("puid"):
+                continue
+            if tipo == "006" and "t_work_mode" not in e:    # 006 tambem e desumidificador
+                continue
+            if e:
+                self._estados[ident] = e
+            (self._fora.add if str(d.get("offlineState")) == "0" else self._fora.discard)(ident)
+            ares.append({"id": ident, "puid": d["puid"], "nome": d.get("deviceNickName") or "Ar Hisense",
+                         "tipo": tipo, "recurso": str(d.get("deviceFeatureCode") or "")})
+        self._lido = time.time()
+        return ares
+
+    def _aceitos(self, a):
+        """Valores que este modelo aceita em cada propriedade."""
+        chave = (a.get("tipo"), a.get("recurso"))
+        if chave not in self._valores:
+            r = self._http("GET", "/clife-svc/get_property_list",
+                           {"deviceTypeCode": chave[0], "deviceFeatureCode": chave[1]})
+            lista = next((r[k] for k in ("status", "data", "propertyList") if isinstance(r.get(k), list)), [])
+            self._valores[chave] = {p["propertyKey"]: str(p.get("propertyValueList") or "")
+                                    for p in lista if isinstance(p, dict) and p.get("propertyKey")}
+        return self._valores[chave]
+
+    # leitura ------------------------------------------------------------
+    def _ar(self, ident):
+        a = next((a for a in self.cfg.ares if a["id"] == ident and a.get("marca") == "hisense"), None)
+        if a is None:
+            raise Falha("Esse aparelho não está mais na lista.")
+        return a
+
+    def atualizar(self, ident, idade=60):
+        with self._trava:
+            if time.time() - self._lido < idade and ident in self._estados:
+                return
+            if self.erro and time.time() - self._lido < min(idade, 20):
+                return
+            self._lido = time.time()
+            try:
+                self._listar()
+                self.erro = None
+            except Falha as e:
+                self.erro = str(e)
+                return
+            try:
+                self._aceitos(self._ar(ident))
+            except Falha:
+                pass                        # sem a lista, vale o que o ar informa
+
+    def estado(self, ident):
+        e, a = self._estados.get(ident), self._ar(ident)
+        erro = self.erro or ("O ar está sem Wi-Fi ou fora da tomada." if ident in self._fora else None)
+        if e is None:
+            return {"pronto": False, "erro": erro}
+        val = self._valores.get((a.get("tipo"), a.get("recurso"))) or {}
+
+        def opcoes(chave, nomes):
+            aceitos = set(val.get(chave, "").split(",")) & set(nomes)
+            return [n for v, n in nomes.items() if not aceitos or v in aceitos] if chave in e else []
+
+        def numero(chave):
+            try:
+                n = float(e.get(chave, ""))
+                return int(n) if n == int(n) else n
+            except ValueError:
+                return None
+
+        def chave(nome):
+            k = HS_CHAVES[nome]
+            if k not in e or (val and k not in val) or (nome == "lados" and a.get("recurso") == "199"):
+                return None
+            return e[k] not in ("0", "")
+
+        modo, alvo = HS_MODOS.get(e.get("t_work_mode")), numero("t_temp")
+        alvo = alvo or None                 # 0 quer dizer: modo sem temperatura
+        faixas = [(int(x), int(y)) for x, y in re.findall(r"(\d+)~(\d+)", val.get("t_temp", ""))]
+        minimo, maximo = next((f for f in faixas if alvo is None or f[0] <= alvo <= f[1]), (16, 30))
+        return {
+            "pronto": True, "erro": erro, "ligado": e.get("t_power") == "1",
+            "modo": modo, "modos": opcoes("t_work_mode", HS_MODOS),
+            "alvo": alvo, "ambiente": numero("f_temp_in") or None,
+            "muda_alvo": modo != "FAN" and alvo is not None,
+            "min": minimo, "max": maximo, "passo": 1,
+            "vento": HS_VENTOS.get(e.get("t_fan_speed")), "ventos": opcoes("t_fan_speed", HS_VENTOS),
+            "horarios": {}, **{n: chave(n) for n in HS_CHAVES},
+        }
+
+    # comandos -----------------------------------------------------------
+    def comandar(self, ident, acao, valor):
+        est = self.estado(ident)
+        if not est["pronto"]:
+            raise Falha(est["erro"] or "Ainda estou lendo o ar. Tente de novo em instantes.")
+        if ident in self._fora:
+            raise Falha(est["erro"])
+        if acao != "ligado" and not est["ligado"]:
+            raise Falha("Ligue o ar primeiro.")
+        if acao == "ligado":
+            muda = {"t_power": "1" if valor else "0"}
+        elif acao == "modo" and valor in est["modos"]:
+            if valor == est["modo"]:
+                return                      # repetir o modo faria o ar perder a temperatura
+            muda = {"t_work_mode": next(k for k, v in HS_MODOS.items() if v == valor)}
+        elif acao == "vento" and valor in est["ventos"]:
+            muda = {"t_fan_speed": next(k for k, v in HS_VENTOS.items() if v == valor)}
+        elif acao == "alvo":
+            if not est["muda_alvo"]:
+                raise Falha("Este modo não usa temperatura.")
+            if isinstance(valor, bool) or not isinstance(valor, (int, float)) \
+                    or not est["min"] <= valor <= est["max"]:
+                raise Falha("O ar aceita de %g a %g graus." % (est["min"], est["max"]))
+            muda = {"t_temp": "%d" % round(valor)}
+        elif acao in HS_CHAVES and est[acao] is not None:
+            muda = {HS_CHAVES[acao]: "1" if valor else "0"}
+        else:
+            raise Falha("Este ar não tem essa opção.")
+        self._http("POST", "/device/pu/property/set", {"puid": self._ar(ident)["puid"], "properties": muda})
+        # Mostra logo a mudanca e confere com o ar alguns segundos depois.
+        with self._trava:
+            self._estados[ident].update(muda)
+            self._lido = time.time() - 55
+
+    def marcar(self, *_, **__):
+        raise Falha("No ar Hisense não dá para marcar horário por aqui. Use o app ConnectLife.")
+
+    desmarcar = marcar
+
+
 # ---------------------------------------------------------------- Gerente
 
 class Gerente:
@@ -1323,6 +1690,7 @@ class Gerente:
     def __init__(self, ip=None):
         self.cfg = Config()
         self.lg = ContaLG(self.cfg)
+        self.hs = ContaHisense(self.cfg)
         self.voz = Voz(self)
         self.tvs = {t["id"]: nova_tv(t, self.cfg.salvar) for t in self.cfg.tvs}
         self.procurando = False
@@ -1358,7 +1726,7 @@ class Gerente:
             time.sleep(0.5)
             tipo, _, ident = (self.cfg.ativo or "").partition(":")
             if tipo == "ar" and time.time() - self._visto < 5:
-                self.lg.atualizar(ident)
+                self.conta(ident).atualizar(ident)
 
     # aparelhos ----------------------------------------------------------
     def tv(self):
@@ -1366,6 +1734,10 @@ class Gerente:
         if tipo != "tv" or ident not in self.tvs:
             raise Falha("Escolha uma TV primeiro.")
         return self.tvs[ident]
+
+    def conta(self, ident):
+        """A conta que cuida deste ar: LG ou Hisense."""
+        return self.hs if self._dados("ar:" + ident).get("marca") == "hisense" else self.lg
 
     def ar(self):
         tipo, _, ident = (self.cfg.ativo or "").partition(":")
@@ -1462,7 +1834,14 @@ class Gerente:
 
     def conectar_lg(self, token):
         self.lg.conectar(token)
-        self.selecionar("ar:" + self.cfg.ares[0]["id"])
+        self.selecionar(next("ar:" + a["id"] for a in self.cfg.ares if not a.get("marca")))
+
+    def conectar_hisense(self, link):
+        self.selecionar(self.hs.conectar(link))
+
+    def sair_hisense(self):
+        self.hs.sair()
+        self._acertar_ativo()
 
     def sair_lg(self):
         self.lg.sair()
@@ -1488,15 +1867,16 @@ class Gerente:
             "versao": VERSAO, "ativo": ativo, "tipo": tipo,
             "aparelhos": [dict(lugar(t), id="tv:" + t["id"], info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
-                         + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado")
+                         + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
                             for a in self.cfg.ares],
             "casa": self.cfg.casa,
             "procurando": self.procurando,
             "achadas": [a for a in self.achadas
                         if not any(self._mesma(t, a) for t in self.cfg.tvs)],
             "tv": self.tvs[ident].estado() if tipo == "tv" and ident in self.tvs else None,
-            "ar": self.lg.estado(ident) if tipo == "ar" else None,
-            "lg": bool(self.cfg.lg.get("token")), "ajustes": self.cfg.ajustes,
+            "ar": self.conta(ident).estado(ident) if tipo == "ar" else None,
+            "lg": bool(self.cfg.lg.get("token")), "hs": bool(self.cfg.hs.get("token")),
+            "ajustes": self.cfg.ajustes,
         }
 
 
@@ -1588,8 +1968,9 @@ class Voz:
         self.trava = threading.Lock()
         self.agora = 0          # minutos do dia, na hora do celular
         self.agendou = None
+        self.central = False    # falando na tela inicial, sem aparelho aberto
 
-    def fazer(self, original, agora=None):
+    def fazer(self, original, agora=None, central=False):
         if isinstance(agora, bool) or not isinstance(agora, int) or not 0 <= agora < 24 * 60:
             h = time.localtime()
             agora = h.tm_hour * 60 + h.tm_min
@@ -1599,7 +1980,7 @@ class Voz:
             raise Falha("Não ouvi nada. " + EXEMPLO)
         if not self.trava.acquire(blocking=False):
             raise Falha("Ainda estou fazendo o pedido anterior.")
-        self.agora, self.agendou = agora, None
+        self.agora, self.agendou, self.central = agora, None, central
         try:
             m = re.match(r"(?:escreve|escrever|escreva|digita|digitar|digite) ", t)
             if m:
@@ -1636,7 +2017,7 @@ class Voz:
         todos = self._aparelhos(tipo)
         if not todos:
             raise Falha("Nenhuma TV foi adicionada ainda." if tipo == "tv"
-                        else "Nenhum ar LG foi adicionado ainda.")
+                        else "Nenhum ar foi adicionado ainda.")
         falado = set(t.split())
         casa = [x for x in todos if x[1].get("casa") and
                 re.search(r"\b%s\b" % re.escape(simples(x[1]["casa"])), t)]
@@ -1656,7 +2037,7 @@ class Voz:
         certos = [x for x in aqui if pontos(x[1]) == melhor]
         if len(certos) == 1:
             return certos[0][0]
-        if self.g.cfg.ativo in [i for i, _ in certos]:
+        if not self.central and self.g.cfg.ativo in [i for i, _ in certos]:
             return self.g.cfg.ativo
         nomes = ", ".join(d.get("comodo") or d["nome"] for _, d in certos)
         raise Falha("Qual %s? Diga o cômodo. Tenho: %s." % (rotulo, nomes))
@@ -1683,7 +2064,7 @@ class Voz:
                 raise Falha("Horário só dá para marcar em um ar por vez. Diga: desliga o ar às 23 horas.")
             return self._desligar_tudo(), antes
         fala_ar = tem(r"ar|ar condicionado|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
-                      + HORARIO + r"|esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
+                      r"horarios?|temporizador|timer|agendamento|esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
         fala_tv = tem(r"tv|teve|televisao|roku|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
         if fala_ar and not (fala_tv and not tem("ar")):
             tipo = "ar"
@@ -1691,6 +2072,10 @@ class Voz:
             tipo = "tv"
         elif antes:
             tipo = antes.partition(":")[0]
+        elif self.central and tem("liga|ligar|ligue|desliga|desligar|desligue"):
+            raise Falha("Diga se é a TV ou o ar, e o cômodo. Exemplo: liga o ar da sala.")
+        elif self.central:
+            tipo = "tv"
         else:
             tipo = ativo or "tv"
         citou = tem("tv|teve|televisao|roku|ar") or set(t.split()) & COMODOS
@@ -1706,9 +2091,10 @@ class Voz:
         for ident, d in self._aparelhos("ar"):
             if d.get("casa", "") == self.g.cfg.casa:
                 i = ident[3:]
-                self.g.lg.atualizar(i, 5)
-                if self.g.lg.estado(i).get("ligado"):
-                    self.g.lg.comandar(i, "ligado", False)
+                conta = self.g.conta(i)
+                conta.atualizar(i, 5)
+                if conta.estado(i).get("ligado"):
+                    conta.comandar(i, "ligado", False)
                     feitos.append(d["nome"])
         if (self.g.cfg.ativo or "").startswith("tv:") and self.g.tv().situacao == "conectada":
             self.g.tv().energia()
@@ -1719,7 +2105,8 @@ class Voz:
 
     # ar -----------------------------------------------------------------
     def _ar(self, ident, t, tem, seguido):
-        lg, i = self.g.lg, ident[3:]
+        i = ident[3:]
+        lg = self.g.conta(i)
         nome = self.g._dados(ident)["nome"]
         lg.atualizar(i, 5)
         e = lg.estado(i)
@@ -1755,6 +2142,10 @@ class Voz:
             manda("economia", not desligar)
             return "Economia " + ("desligada" if desligar else "ligada")
         if tem("desliga|desligar|desligue|apaga|apagar"):
+            for r, acao in (("silencioso", "silencio"), ("turbo|rapido", "rapido"), ("dormir|noturno", "dormir")):
+                if tem("modo") and tem(r) and e.get(acao) is not None:
+                    manda(acao, False)
+                    return "Modo desligado"
             manda("ligado", False)
             return nome + " desligado"
 
@@ -1767,6 +2158,14 @@ class Voz:
                 feito.append(nome + " ligado")
             else:
                 feito.append(nome + " já estava ligado")
+
+        for r, acao, titulo in (("silencioso|silencio", "silencio", "Modo silencioso"),
+                                ("turbo|rapido|potente", "rapido", "Resfriamento rápido"),
+                                ("dormir|sono|noturno", "dormir", "Modo dormir")):
+            if tem(r) and e.get(acao) is not None:
+                tira = tem("desativa|tira|tirar|para|sai|sem")
+                manda(acao, not tira)
+                return ". ".join(feito + [titulo + (" desligado" if tira else " ligado")])
 
         vento = tem("vento|ventilacao|ventilador|velocidade")
         if vento and not tem("modo"):
@@ -1832,7 +2231,7 @@ class Voz:
             if not acoes:
                 raise Falha("Não tem horário marcado nesse ar.")
             for a in acoes:
-                self.g.lg.desmarcar(i, a)
+                self.g.conta(i).desmarcar(i, a)
             return "Horário cancelado"
         hora = achar_hora(t, self.agora)
         if not hora:
@@ -1852,8 +2251,8 @@ class Voz:
                 manda("ligado", True)
                 inicio = nome + " ligado. "
         try:
-            fim = self.g.lg.marcar(i, acao, **{"em" if tipo in ("em", "por") else "relogio": valor},
-                                   agora=self.agora)
+            fim = self.g.conta(i).marcar(i, acao, **{"em" if tipo in ("em", "por") else "relogio": valor},
+                                         agora=self.agora)
         except Falha as x:
             raise Falha(inicio + str(x))
         self.agendou = i if acao == "ligar" else None
@@ -1884,7 +2283,7 @@ class Voz:
     def _tv(self, ident, t, tem, seguido):
         nome = self.g._dados(ident)["nome"]
         if tem("desliga|desligar|desligue|liga|ligar|ligue") and achar_hora(t, self.agora):
-            raise Falha("Horário eu só marco no ar LG. Na TV, use os temporizadores das configurações dela.")
+            raise Falha("Horário eu só marco no ar. Na TV, use os temporizadores das configurações dela.")
         if tem("desliga|desligar|desligue") and not tem("mudo|som"):
             tv = self._tv_pronta(ident, ligada=False)
             if tv.situacao != "conectada":
@@ -2062,6 +2461,13 @@ def reiniciar():
 
 # ----------------------------------------------------------------- Pagina
 
+PAGINA_VOLTA = """<!DOCTYPE html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width"><title>Controle</title>
+<body style="background:#17191c;color:#f3f1ec;font:18px/1.5 sans-serif;margin:0;padding:48px 24px">
+<h1 style="margin:0 0 12px">%s</h1><p style="margin:0 0 28px">%s</p>
+<a href="/" style="display:block;background:#f3f1ec;color:#17191c;padding:16px;border-radius:16px;
+text-align:center;text-decoration:none;font-weight:600">Abrir o controle</a></body></html>"""
+
 PAGINA = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -2101,22 +2507,40 @@ main>section{display:flex;flex-direction:column;gap:clamp(8px,1.6dvh,16px);width
 main>section.meio{margin:auto 0}
 .l{display:grid;gap:10px}.c2{grid-template-columns:1fr 1fr}.c3{grid-template-columns:repeat(3,1fr)}.c4{grid-template-columns:repeat(4,1fr)}
 .r{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:14px;min-height:calc(62px*var(--k));padding:8px 2px}
-.modo{display:flex;background:var(--poco);border-radius:14px;padding:4px;margin:0 auto 10px;width:max-content}
-.modo button{min-height:44px;border-radius:11px;background:none;padding:0 20px;font-size:15px;color:var(--txt2)}
-.modo button[aria-pressed=true]{background:var(--tecla2);color:var(--txt)}
-.disco{position:relative;width:clamp(156px,calc(26dvh*var(--k)),290px);aspect-ratio:1;border-radius:50%;background:var(--tecla);margin:0 auto;overflow:hidden}
+#paineis{display:flex;gap:16px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;margin:0 -16px;padding:0 16px;scroll-padding:0 16px;height:calc(148px*var(--k));flex:none}
+#paineis::-webkit-scrollbar{display:none}
+.pagina{flex:0 0 100%;scroll-snap-align:center;scroll-snap-stop:always;height:100%;min-width:0}
+#atalhos{display:contents}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:1fr 1fr;gap:8px;background:var(--tecla);border-radius:28px;padding:10px 14px}
+.tile{min-height:0;min-width:0;padding:0 4px;border-radius:14px;background:var(--tecla2);overflow:hidden;position:relative;font-size:12px;line-height:1.15;overflow-wrap:anywhere;display:grid;place-items:center}
+.tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:inherit}
+.pm{display:grid;grid-template-columns:1fr 2fr;gap:10px}.pm.sv{grid-template-columns:1fr}
+.midia{display:grid;grid-template-rows:1fr 1fr;gap:10px;height:100%;min-height:0}
+.barra{display:flex;background:var(--tecla);border-radius:999px;overflow:hidden}
+.barra button{flex:1;height:100%;min-height:0;border-radius:0;background:none;display:grid;place-items:center;font-size:15px;padding:0}
+.barra button:active,.barra button.ap{background:var(--tecla2);transform:none}
+.ch{fill:currentColor;stroke-width:1}
+#pontos{display:flex;justify-content:center;align-items:center;gap:10px;height:10px;flex:none}
+#pontos i{width:7px;height:7px;border-radius:50%;background:var(--linha);transition:.15s}#pontos i.a{width:20px;border-radius:4px;background:var(--cor)}
+#dir{position:relative;--d:clamp(176px,calc(100dvh - 446px),262px);height:calc(var(--d)*var(--k));flex:none}
+.disco{position:relative;height:100%;aspect-ratio:1;border-radius:50%;background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);margin:0 auto;overflow:hidden}
+.canto{position:absolute;width:64px;height:58px;min-height:0;padding:0;background:none;font-size:12px;color:var(--txt2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;z-index:1}
+.canto svg{color:var(--txt)}.canto[aria-pressed=true],.canto[aria-pressed=true] svg{color:var(--cor)}#mudo[aria-pressed=true],#mudo[aria-pressed=true] svg{color:var(--verm)}
+.k1{left:-6px;top:-4px}.k2{right:-6px;top:-4px}.k3{left:-6px;bottom:-4px}.k4{right:-6px;bottom:-4px}
+#base{flex:none}#base button{border-radius:999px;background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);min-height:calc(56px*var(--k));display:flex;align-items:center;justify-content:center;gap:10px}
+#base button:active,#base button.ap{background:var(--tecla2)}
 .disco button{position:absolute;background:none;border-radius:0;display:grid;place-items:center;padding:0;min-height:0}
 .disco button:active,.disco button.ap{transform:none;background:var(--tecla2)}
 .dc{left:28%;right:28%;height:29%}.dl{top:28%;bottom:28%;width:29%}
 #u{top:0}#d{bottom:0}#e{left:0}#dd{right:0}
 .disco #ok{left:30%;top:30%;width:40%;height:40%;border-radius:50%;background:var(--cor);color:#17191c;font-weight:700;font-size:20px}
 .disco #ok:active{filter:brightness(.85)}
-#area{height:clamp(156px,calc(26dvh*var(--k)),290px);border-radius:24px;background:var(--tecla);touch-action:none;display:grid;place-items:center;text-align:center;color:var(--txt2);font-size:15px;padding:20px}
-.col{background:var(--tecla);border-radius:28px;display:flex;flex-direction:column;align-items:center;justify-content:space-between;overflow:hidden}
-.col button{width:100%;min-height:calc(52px*var(--k));border-radius:0;display:grid;place-items:center;background:none}
+#area{height:100%;border-radius:28px;background:var(--poco);box-shadow:inset 0 0 0 1px var(--tecla);touch-action:none;display:grid;place-items:center;text-align:center;color:var(--txt2);font-size:15px;padding:20px}
+.col{min-height:0;height:100%;background:var(--tecla);border-radius:28px;display:flex;flex-direction:column;align-items:center;justify-content:space-between;overflow:hidden}
+.col button{width:100%;min-height:0;flex:1;border-radius:0;display:grid;place-items:center;background:none}
 .col button:active,.col button.ap{background:var(--tecla2);transform:none}
 .col span{font-size:14px;color:var(--txt2);font-variant-numeric:tabular-nums}
-.pilha{display:flex;flex-direction:column;gap:10px}.pilha button{flex:1}
+.pilha{display:flex;flex-direction:column;gap:10px}.pilha button{flex:1;min-height:0;border-radius:28px}
 .at{display:flex;gap:10px;overflow-x:auto;margin:0 -16px;padding:0 16px;scrollbar-width:none}
 .at::-webkit-scrollbar{display:none}
 .at button{flex:none;font-size:15px;padding:0 18px}
@@ -2140,6 +2564,7 @@ h2{font-size:16px;font-weight:600;margin:14px 0 0}
 .topo{display:flex;align-items:center;gap:6px;margin-left:-12px}
 .topo button{background:none}
 input[type=text],input[type=password],input[type=time]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
+.botao{display:grid;place-items:center;min-height:54px;border-radius:14px;background:var(--cor);color:#17191c;font-weight:600;text-decoration:none}
 p{margin:0}.dica{color:var(--txt2);font-size:15px}
 a{color:#a9caff}
 ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
@@ -2152,6 +2577,7 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .chips button[aria-pressed=true]{background:var(--cor);color:#17191c;font-weight:600}
 #fala{width:112px;height:112px;border-radius:50%;padding:0;display:grid;place-items:center;margin:8px auto 0;background:var(--cor);color:#17191c}#fala svg{width:44px;height:44px}
 #fala.ouve{background:var(--verm);animation:pulsa 1.2s ease-in-out infinite}@keyframes pulsa{50%{box-shadow:0 0 0 14px rgba(255,97,87,.22)}}
+.ini #sit::before,.ini #seta{display:none}.ini #troca{cursor:default}#v-aparelhos #fTxt{min-height:0}#v-aparelhos #fTxt:empty{display:none}
 #fSit{text-align:center;color:var(--txt2)}#fTxt{text-align:center;font-size:20px;min-height:54px;overflow-wrap:anywhere}
 #alerta{background:#3d2a1a;color:#ffd9b0;border-radius:14px;padding:12px 14px;font-size:15px;margin:0 0 10px}
 .bolas{display:flex;gap:10px}
@@ -2163,8 +2589,9 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .graus div{text-align:center}
 #alvo{font-size:84px;line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
 input[type=time]{color:var(--txt);font-family:inherit;color-scheme:dark}
-#fHora input{flex:1;min-width:0}#fHora button{flex:none;padding:0 22px}
+#fHora input,#fV input{flex:1;min-width:0}#fHora button,#fV button{flex:none;padding:0 22px}
 #hMarcas:empty{display:none}
+.barras6{display:grid;grid-template-columns:repeat(6,1fr);grid-template-rows:1fr 1fr;gap:8px;height:100%}.barras6 button{min-height:0;padding:0}.pagina>.cor{height:100%;align-items:stretch}.pagina>.cor button{height:100%}
 .fraco #alvo{color:var(--txt2)}
 nav{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--tecla);padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
 nav button{background:none;min-height:54px;font-size:13px;color:var(--txt2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:0}
@@ -2194,11 +2621,19 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <symbol id="i-tec" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></symbol>
 <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
 <symbol id="i-est" viewBox="0 0 24 24"><path d="m12 4 2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z"/></symbol>
+<symbol id="i-toque" viewBox="0 0 24 24"><path d="M9 12V5.5a1.5 1.5 0 0 1 3 0V11l5 1.2a2 2 0 0 1 1.6 2.3L18 18a4 4 0 0 1-4 3h-1.5a4 4 0 0 1-3.2-1.6L5.5 14.5a1.4 1.4 0 0 1 2.1-1.8L9 14M5.5 8a5 5 0 1 1 10 0"/></symbol>
+<symbol id="i-setas" viewBox="0 0 24 24"><path d="m9 6 3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3M12 12h.01"/></symbol>
+<symbol id="i-guia" viewBox="0 0 24 24"><path d="M4 6h3M10 6h10M4 12h3M10 12h10M4 18h3M10 18h10"/></symbol>
+<symbol id="i-pp" viewBox="0 0 24 24"><path d="M4 5v14l9-7zM16 5h1v14h-1zM20 5h1v14h-1z"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
+<symbol id="i-pausa" viewBox="0 0 24 24"><path d="M8 5h2v14H8zM14 5h2v14h-2z"/></symbol>
+<symbol id="i-rec" viewBox="0 0 24 24"><path d="M12 6v12l-9-6zM21 6v12l-9-6z"/></symbol>
+<symbol id="i-ava" viewBox="0 0 24 24"><path d="M3 6v12l9-6zM12 6v12l9-6z"/></symbol>
 <symbol id="i-lapis" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18z"/></symbol>
 </svg>
 
 <header>
-<button id="troca" aria-label="Trocar de aparelho"><b><span id="nome">Controle LG</span><svg><use href="#i-d"/></svg></b><span id="sit" role="status">Abrindo</span></button>
+<button id="troca"><b><svg id="seta" aria-hidden="true"><use href="#i-e"/></svg><span id="nome">Controle</span></b><span id="sit" role="status">Abrindo</span></button>
 <button id="mic" class="red" aria-label="Falar um comando"><svg><use href="#i-mic"/></svg></button>
 <button id="engrenagem" class="red" aria-label="Ajustes do controle"><svg><use href="#i-aj"/></svg></button>
 <button id="energia" class="red" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button>
@@ -2212,10 +2647,10 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button data-ir="aparelhos">Escolher outro aparelho</button>
 </section>
 
-<section id="v-controle" class="meio" hidden></section>
-<div id="pecas" hidden>
-<div data-bloco="direcional">
-<div class="modo"><button id="mSetas" aria-pressed="true">Setas</button><button id="mToque" aria-pressed="false">Ponteiro</button></div>
+<section id="v-controle" class="meio" hidden>
+<div id="paineis" role="group" aria-label="Painéis. Passe para o lado."></div>
+<div id="pontos" aria-hidden="true"></div>
+<div id="dir">
 <div class="disco" id="disco">
 <button id="u" class="dc" data-b="UP" data-rep aria-label="Para cima"><svg><use href="#i-u"/></svg></button>
 <button id="e" class="dl" data-b="LEFT" data-rep aria-label="Para a esquerda"><svg><use href="#i-e"/></svg></button>
@@ -2223,26 +2658,37 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button id="d" class="dc" data-b="DOWN" data-rep aria-label="Para baixo"><svg><use href="#i-d"/></svg></button>
 <button id="ok" data-b="ENTER">OK</button>
 </div>
-<div id="area" hidden>Arraste para mover a setinha da TV.<br>Toque para clicar. Dois dedos rolam.</div>
+<div id="area" hidden>Arraste para mover<br>a setinha da TV.<br>Toque para clicar.<br>Dois dedos rolam.</div>
+<button class="canto k1" id="bEntradas" data-aba="apps"><svg><use href="#i-ent"/></svg><span>Entradas</span></button>
+<button class="canto k2" data-b="MENU"><svg><use href="#i-aj"/></svg><span>Menu</span></button>
+<button class="canto k3" id="mToque" aria-pressed="false"><svg><use href="#i-toque"/></svg><span>Toque</span></button>
+<button class="canto k4" id="mudo" data-b="MUTE" aria-pressed="false"><svg><use href="#i-mudo"/></svg><span>Mudo</span></button>
 </div>
-<div data-bloco="acoes" class="l c4">
-<button class="r" data-b="BACK"><svg><use href="#i-volta"/></svg>Voltar</button>
-<button class="r" data-b="HOME"><svg><use href="#i-casa"/></svg>Início</button>
-<button class="r" id="bEntradas" data-aba="apps"><svg><use href="#i-ent"/></svg>Entradas</button>
-<button class="r" data-b="MENU"><svg><use href="#i-aj"/></svg>Menu</button>
+<div class="l c2" id="base">
+<button data-b="BACK"><svg><use href="#i-volta"/></svg>Voltar</button>
+<button data-b="HOME"><svg><use href="#i-casa"/></svg>Início</button>
 </div>
-<div data-bloco="volume" class="l c3">
-<div class="col"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-mais"/></svg></button><span id="vol">Volume</span><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-menos"/></svg></button></div>
-<div class="pilha"><button class="r" id="mudo" data-b="MUTE" aria-pressed="false"><svg><use href="#i-mudo"/></svg>Mudo</button><button data-b="EXIT" style="font-size:14px" aria-label="Sair do menu">Sair</button></div>
+</section>
+<div id="pecas" hidden>
+<div data-bloco="midia" class="pagina pm">
+<div class="col cv"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-mais"/></svg></button><span class="vol">Volume</span><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-menos"/></svg></button></div>
+<div class="midia">
+<div class="barra"><button data-b="PLAY" id="bPlay" aria-label="Tocar"><svg class="ch"><use href="#i-play"/></svg></button><button data-b="PAUSE" id="bPausa" aria-label="Pausar"><svg class="ch"><use href="#i-pausa"/></svg></button></div>
+<div class="barra"><button data-b="REWIND" aria-label="Retroceder"><svg class="ch"><use href="#i-rec"/></svg></button><button data-b="FASTFORWARD" aria-label="Avançar"><svg class="ch"><use href="#i-ava"/></svg></button></div>
+</div>
+</div>
+<div data-bloco="volume" class="pagina l c3">
+<div class="col cv"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-mais"/></svg></button><span class="vol">Volume</span><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-menos"/></svg></button></div>
+<div class="pilha"><button class="r" id="bNum" data-aba="numeros"><svg><use href="#i-num"/></svg>Números</button><button class="r" data-b="GUIDE"><svg><use href="#i-guia"/></svg>Guia</button></div>
 <div class="col"><button data-b="CHANNELUP" data-rep aria-label="Próximo canal"><svg><use href="#i-u"/></svg></button><span>Canal</span><button data-b="CHANNELDOWN" data-rep aria-label="Canal anterior"><svg><use href="#i-d"/></svg></button></div>
 </div>
-<div data-bloco="atalhos" class="at" id="atalhos"></div>
+<div data-bloco="atalhos" id="atalhos"></div>
 </div>
 
 <section id="v-numeros" class="meio" hidden></section>
 <section id="v-apps" hidden>
 <h2 id="hEnt" style="margin-top:4px">Entradas</h2><div id="lEnt" class="lista"></div>
-<h2>Aplicativos</h2><p class="dica">A estrela põe o app nos atalhos da tela principal.</p><div id="lApp" class="lista"></div>
+<h2>Aplicativos</h2><p class="dica">A estrela põe o app nos atalhos do controle.</p><div id="lApp" class="lista"></div>
 </section>
 <section id="v-texto" class="meio" hidden>
 <p class="dica" id="dicaTx">Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.</p>
@@ -2266,11 +2712,16 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 </section>
 
 <section id="v-aparelhos" hidden>
-<div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Aparelhos</h1></div>
+<div id="vozBox" class="lista" style="gap:14px">
+<button id="fala" aria-label="Tocar para falar"><svg><use href="#i-mic"/></svg></button>
+<p id="fSit" role="status">Toque e fale. Exemplo: “liga o ar da sala”</p><p id="fTxt"></p>
+<form id="fV" class="linha"><input type="text" id="cv" aria-label="Escrever o pedido" autocomplete="off" enterkeyhint="send" placeholder="Ou escreva o pedido"><button class="pri">Fazer</button></form>
+</div>
 <div id="lCasas" class="at" role="group" aria-label="Casa"></div>
 <div id="lDisp" class="lista"></div>
-<button data-ir="adicionar" class="pri">Adicionar TV ou Roku</button>
+<button data-ir="adicionar">Adicionar TV ou Roku</button>
 <button data-ir="conta" id="bConta">Adicionar ar-condicionado LG</button>
+<button data-ir="hisense" class="bHs">Adicionar ar-condicionado Hisense</button>
 </section>
 
 <section id="v-editar" hidden>
@@ -2291,6 +2742,20 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <form id="cF" class="lista"><label for="ip" class="dica">Não apareceu? Digite o endereço IP, que fica nas configurações de rede da TV.</label>
 <input type="text" id="ip" inputmode="decimal" placeholder="192.168.0.50" autocomplete="off"><button>Usar este endereço</button></form>
 <button data-ir="conta" id="bConta2">Adicionar ar-condicionado LG</button>
+<button data-ir="hisense" class="bHs">Adicionar ar-condicionado Hisense</button>
+</section>
+
+<section id="v-hisense" hidden>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ar-condicionado Hisense</h1></div>
+<div id="hsNova" class="lista" style="gap:14px">
+<p>O ar já precisa estar no app ConnectLife. Você entra na página da própria Hisense, e a senha não passa por este controle.</p>
+<a href="/hisense" target="_blank" class="botao">1. Entrar na conta</a>
+<p>2. Depois de entrar, abre uma página chamada <b>My Home Assistant</b>. É só a página de volta, você não precisa instalar nada.</p>
+<p>3. Nela, segure o dedo no <b>endereço</b>, no alto da tela, e copie. Volte aqui e cole.</p>
+<form id="fHs" class="lista"><label for="hsL" class="dica">Endereço copiado</label><input type="text" id="hsL" autocomplete="off" placeholder="https://my.home-assistant.io/…"><button class="pri" id="bHs">Conectar</button></form>
+<p class="dica">O acesso fica guardado só neste celular. Não mande esse endereço para ninguém.</p>
+</div>
+<div id="hsOk" class="lista" hidden><p>Sua conta Hisense está conectada.</p><button id="sairHs">Desconectar a conta Hisense</button></div>
 </section>
 
 <section id="v-conta" hidden>
@@ -2306,15 +2771,12 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <section id="v-voz" hidden>
 <div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Falar um comando</h1></div>
-<button id="fala" aria-label="Tocar para falar"><svg><use href="#i-mic"/></svg></button>
-<p id="fSit" role="status"></p><p id="fTxt"></p>
-<form id="fV" class="lista"><label for="cv" class="dica">Ou escreva o pedido</label><input type="text" id="cv" autocomplete="off" enterkeyhint="send" placeholder="Liga o ar do quarto"><button class="pri">Fazer</button></form>
 <p class="dica">Exemplos: “liga o ar do quarto e coloca em 22 graus”, “abre a Netflix na sala”, “volume em 10”, “canal 4”, “desliga o ar às 3 da manhã”, “desliga tudo”.</p>
 </section>
 
 <section id="v-ajustes" hidden>
-<div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ajustes</h1></div>
-<h2>Tela principal da TV</h2><p class="dica">Ligue o que você quer ver e use as setas para mudar a ordem.</p><div id="lBlocos" class="lista"></div>
+<div class="topo"><button class="red" id="voltaAj" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ajustes</h1></div>
+<h2>Painéis do controle da TV</h2><p class="dica">São os que passam para o lado. Ligue os que você quer e use as setas para mudar a ordem.</p><div id="lBlocos" class="lista"></div>
 <h2>Atalhos de apps</h2><button id="favAuto" class="chave">Escolher os apps sozinho</button><p class="dica">Para escolher você mesmo, toque nas estrelas da aba Apps.</p>
 <h2>Aparência</h2><div class="bolas" id="cores"></div>
 <button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
@@ -2333,7 +2795,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <script>
 const $=i=>document.getElementById(i),$$=s=>document.querySelectorAll(s);
-let est=null,aba='controle',folha='',tAv,parado=false,editando='';
+let est=null,aba='controle',folha='aparelhos',antesAj='',tAv,parado=false,editando='';
 const marcas={};
 const mudou=(k,v)=>{const j=JSON.stringify(v);if(marcas[k]===j)return false;marcas[k]=j;return true};
 function avisa(t){const a=$('aviso');a.textContent=t;a.classList.add('v');clearTimeout(tAv);tAv=setTimeout(()=>a.classList.remove('v'),3600)}
@@ -2347,17 +2809,18 @@ const icone=n=>`<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const NUM=()=>'<div class="l c3 num">'+['1','2','3','4','5','6','7','8','9','–','0'].map(n=>`<button data-b="${n==='–'?'DASH':n}"${n==='–'?' aria-label="Traço"':''}>${n}</button>`).join('')+'<button data-b="ENTER" style="font-size:18px">OK</button></div>';
 const COR=()=>'<div class="l c4 cor">'+[['RED','vermelho','#ff6157'],['GREEN','verde','#3fb984'],['YELLOW','amarelo','#f3cc3a'],['BLUE','azul','#6fa0f0']].map(c=>`<button data-b="${c[0]}" aria-label="Botão ${c[1]}"><i style="background:${c[2]}"></i></button>`).join('')+'</div>';
 const MID=()=>'<div class="l c4 txt14">'+[['REWIND','Recuar'],['PLAY','Tocar'],['PAUSE','Pausar'],['FASTFORWARD','Avançar']].map(c=>`<button data-b="${c[0]}">${c[1]}</button>`).join('')+'</div>';
-$('v-numeros').innerHTML=NUM()+COR()+MID()+'<div class="l c3 txt14"><button data-b="GUIDE">Guia</button><button data-b="LIST">Canais</button><button data-b="INFO">Info</button></div>';
-for(const[k,f]of[['numeros',NUM],['cores',COR],['midia',MID]]){const d=document.createElement('div');d.dataset.bloco=k;d.innerHTML=f();$('pecas').append(d)}
+$('v-numeros').innerHTML=NUM()+COR()+MID()+'<div class="l c4 txt14"><button data-b="GUIDE">Guia</button><button data-b="LIST">Canais</button><button data-b="INFO">Info</button><button data-b="EXIT">Sair</button></div>';
+for(const[k,h]of[['numeros','<div class="barras6 num">'+['1','2','3','4','5','6','7','8','9','0'].map(n=>`<button data-b="${n}">${n}</button>`).join('')+'<button data-b="DASH" aria-label="Traço">–</button><button data-b="ENTER" style="font-size:16px">OK</button></div>'],['cores',COR()]]){const d=document.createElement('div');d.dataset.bloco=k;d.className='pagina';d.innerHTML=h;$('pecas').append(d)}
 const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p]));
-const NOMES={direcional:'Setas e ponteiro',acoes:'Voltar, Início, Entradas e Menu',volume:'Volume, mudo e canal',atalhos:'Atalhos de apps',midia:'Tocar e pausar',cores:'Botões coloridos',numeros:'Números'};
+const NOMES={midia:'Volume, tocar e avançar',volume:'Volume, números e canal',atalhos:'Atalhos de apps',cores:'Botões coloridos',numeros:'Números'};
 
 /* botoes da TV: toque simples ou segurar para repetir */
 let seg=null;
 const solta=()=>{if(seg){clearTimeout(seg.t);seg.b.classList.remove('ap');seg=null}};
-document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-b]');if(!b||e.button)return;solta();vibra();
-  const s=seg={b,t:0};b.classList.add('ap');const nome=b.dataset.b;manda('botao',{nome});
-  if('rep' in b.dataset){const vai=async()=>{if(seg!==s)return;const ok=await manda('botao',{nome});if(ok&&seg===s)s.t=setTimeout(vai,130)};s.t=setTimeout(vai,420)}});
+document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-b]');if(!b||e.button)return;solta();
+  const s=seg={b,t:0,espera:!!b.closest('#paineis')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
+  if('rep' in b.dataset){const vai=async()=>{if(seg!==s)return;const ok=await s.faz();if(ok&&seg===s)s.t=setTimeout(vai,130)};s.t=setTimeout(vai,420)}});
+window.addEventListener('pointerup',()=>{if(seg&&seg.espera)seg.faz()});
 ['pointerup','pointercancel','blur'].forEach(n=>window.addEventListener(n,solta));
 document.addEventListener('pointerout',e=>{if(seg&&e.target.closest('[data-b]')===seg.b&&!seg.b.contains(e.relatedTarget))solta()});
 document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-b],#area'))e.preventDefault()});
@@ -2365,10 +2828,15 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
   if(b.dataset.b){if(e.detail===0)manda('botao',{nome:b.dataset.b});return}
   if('aba' in b.dataset){vibra();aba=b.dataset.aba;folha='';pinta();document.querySelector('main').scrollTop=0}
   if('ir' in b.dataset)ir(b.dataset.ir)});
-function ir(f){if(folha==='voz'&&f!=='voz')para();folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
+function ir(f){if(f!==folha)para();folha=f;editando='';if(f==='adicionar')manda('procurar').then(le);pinta();document.querySelector('main').scrollTop=0}
 
-function modo(p){$('disco').hidden=p;$('area').hidden=!p;$('mSetas').setAttribute('aria-pressed',!p);$('mToque').setAttribute('aria-pressed',p)}
-$('mSetas').onclick=()=>modo(false);$('mToque').onclick=()=>modo(true);
+function modo(p){$('disco').hidden=p;$('area').hidden=!p;const b=$('mToque');b.setAttribute('aria-pressed',p);b.innerHTML=icone(p?'setas':'toque')+'<span>'+(p?'Setas':'Toque')+'</span>'}
+$('mToque').onclick=()=>{vibra();modo($('area').hidden)};
+/* paineis que passam para o lado */
+const paginas=()=>[...$$('#paineis .pagina')].filter(p=>p.offsetWidth);
+function pontos(){const P=paginas();if(!P.length){$('pontos').replaceChildren();return}const c=$('paineis'),k=Math.min(P.length-1,Math.max(0,Math.round(c.scrollLeft/(P[0].offsetWidth+16))));
+  if(mudou('pag',[P.length,k]))$('pontos').replaceChildren(...(P.length>1?P:[]).map((_,i)=>{const d=document.createElement('i');if(i===k)d.className='a';return d}))}
+$('paineis').addEventListener('scroll',pontos,{passive:true});
 (()=>{const a=$('area'),d=new Map();let ax=0,ay=0,rol=0,andou=0,t0=0,dois=false,ocup=false;
   async function envia(){if(ocup)return;ocup=true;
     while(Math.abs(ax)>=1||Math.abs(ay)>=1||Math.abs(rol)>=12){
@@ -2389,8 +2857,9 @@ function bi(ic,rot,fn,pres){const b=document.createElement('button');b.type='but
 function linha(...x){const d=document.createElement('div');d.className='linha';d.append(...x);return d}
 const ajusta=d=>manda('ajustes',d).then(le);
 
-$('troca').onclick=()=>{vibra();ir(folha==='aparelhos'?'':'aparelhos')};
-$('engrenagem').onclick=()=>{vibra();ir(folha==='ajustes'?'':'ajustes')};
+$('troca').onclick=()=>{if(folha!=='aparelhos'){vibra();ir('aparelhos')}};
+const saiAj=()=>{vibra();ir(antesAj)};$('voltaAj').onclick=saiAj;
+$('engrenagem').onclick=()=>{if(folha==='ajustes'){saiAj();return}vibra();antesAj=folha==='aparelhos'?folha:'';ir('ajustes')};
 $('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
 $('cTentar').onclick=()=>manda('tentar').then(le);
 $('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
@@ -2406,6 +2875,9 @@ function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=
   const a=est.aparelhos,usados=unicos(a.map(x=>x.comodo));sugere('sC','nc',[...usados,...['Sala','Quarto','Cozinha','Escritório'].filter(c=>!usados.some(u=>u.toLowerCase()===c.toLowerCase()))].slice(0,8));sugere('sK','nk',unicos(a.map(x=>x.casa)))}
 $('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
   $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
+$('fHs').onsubmit=async e=>{e.preventDefault();const v=$('hsL').value.trim();if(!v){avisa('Cole o endereço copiado.');$('hsL').focus();return}
+  $('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{link:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsL').value='';folha=''}le()};
+$('sairHs').onclick=()=>manda('hs_sair').then(le);
 $('sairLG').onclick=()=>manda('lg_sair').then(le);
 $('favAuto').onclick=()=>ajusta({favoritos:est.ajustes.favoritos===null?autoFav().map(a=>a.nome):null});
 $('cGrande').onclick=()=>ajusta({grande:!est.ajustes.grande});$('cVibrar').onclick=()=>ajusta({vibrar:!est.ajustes.vibrar});
@@ -2422,19 +2894,25 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
   if(mudou('botoes',[t.marca,t.botoes])){const tem=n=>!t.botoes||t.botoes.includes(n);
     $$('[data-b]').forEach(b=>b.hidden=!tem(b.dataset.b));
     $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=cores],[data-bloco=numeros],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
-    document.querySelector('.modo').hidden=rk;if(rk)modo(false);$('nomeNum').textContent=rk?'Mídia':'Números';
-    $('bEntradas').lastChild.textContent=rk&&!t.entradas.length?'Apps':'Entradas';$('hEnt').hidden=$('lEnt').hidden=rk&&!t.entradas.length;
+    $('mToque').hidden=$('bNum').hidden=rk;if(rk)modo(false);
+    $$('.cv').forEach(e=>e.classList.toggle('vazio',!tem('VOLUMEUP')));PECAS.midia.classList.toggle('sv',!tem('VOLUMEUP'));
+    /* no Roku a mesma tecla toca e pausa; na LG sao duas */
+    if(rk)$('bPausa').hidden=true;$('bPlay').querySelector('use').setAttribute('href',rk?'#i-pp':'#i-play');$('bPlay').setAttribute('aria-label',rk?'Tocar ou pausar':'Tocar');$('nomeNum').textContent=rk?'Mídia':'Números';
+    $('bEntradas').querySelector('span').textContent=rk&&!t.entradas.length?'Apps':'Entradas';$('hEnt').hidden=$('lEnt').hidden=rk&&!t.entradas.length;
     $('dicaTx').textContent=rk?'No Roku, abra primeiro a tela de busca. Depois escreva aqui e envie.':'Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.'}
   $('alerta').textContent=t.alerta||'';$('alerta').hidden=!t.alerta;
   if(mudou('apps',[t.apps,t.entradas,est.ajustes.favoritos])){const F=favs().map(a=>a.nome);
     $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>ajusta({favoritos:tem?F.filter(n=>n!==a.nome):[...F,a.nome]}),tem))}));
     if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
     $('lEnt').replaceChildren(...(rk?[]:[bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'}))]),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
-    $('atalhos').replaceChildren(...favs().map(a=>bt(a.nome,abre(a),'','atalho')))}
-  $('vol').textContent=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;
-  $('mudo').setAttribute('aria-pressed',!!t.mudo);$('mudo').style.color=t.mudo?'var(--verm)':''}
+    const T=[...favs().map(a=>{const b=bt(a.nome,abre(a),'','tile');b.setAttribute('aria-label',a.nome);if(a.cor)b.style.background=a.cor;
+      if(a.icone){const g=new Image();g.alt='';g.draggable=false;g.onerror=()=>g.remove();g.src='/api/icone?tv='+encodeURIComponent(est.ativo.slice(3))+'&app='+encodeURIComponent(a.id);b.append(g)}return b}),bt('Todos',()=>{aba='apps';folha='';pinta()},'','tile')];
+    const pg=[];while(T.length){const d=document.createElement('div');d.className='pagina tiles';d.append(...T.splice(0,8));pg.push(d)}$('atalhos').replaceChildren(...pg);marcas.pag=''}
+  if(mudou('dev',est.ativo))$('paineis').scrollLeft=0;pontos();
+  const tv=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;$$('.vol').forEach(e=>e.textContent=tv);
+  $('mudo').setAttribute('aria-pressed',!!t.mudo)}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
-  if(mudou('blocos',a.blocos)){$('pecas').append(...Object.values(PECAS));$('v-controle').append(...a.blocos.map(b=>PECAS[b]));
+  if(mudou('blocos',a.blocos)){$('pecas').append(...Object.values(PECAS));$('paineis').append(...a.blocos.map(b=>PECAS[b]).filter(Boolean));marcas.pag='';
     const L=[...a.blocos,...Object.keys(NOMES).filter(b=>!a.blocos.includes(b))];
     $('lBlocos').replaceChildren(...L.map(b=>{const i=a.blocos.indexOf(b),on=i>=0,c=bt(NOMES[b],()=>ajusta({blocos:on?a.blocos.filter(x=>x!==b):[...a.blocos,b]}),'','chave');c.setAttribute('aria-pressed',on);
       const move=d=>()=>{const n=[...a.blocos];n.splice(i,1);n.splice(i+d,0,b);ajusta({blocos:n})};
@@ -2447,7 +2925,7 @@ function pintaLista(){
     $('lCasas').replaceChildren(...casas.map(c=>{const b=document.createElement('button');b.textContent=c||'Sem casa';b.setAttribute('aria-pressed',c===est.casa);b.onclick=()=>{vibra();manda('casa',{nome:c}).then(le)};return b}));
     const L=est.aparelhos.filter(d=>d.casa===est.casa),cs=[...new Set(L.map(d=>d.comodo))].sort(por),nos=[];
     for(const c of cs){if(cs.length>1||c){const h=document.createElement('h2');h.textContent=c||'Sem cômodo';nos.push(h)}
-      for(const d of L.filter(x=>x.comodo===c)){const b=bt(d.nome,async()=>{await manda('selecionar',{id:d.id});aba='controle';folha='';le()},d.info);if(d.id===est.ativo)b.setAttribute('aria-current','true');
+      for(const d of L.filter(x=>x.comodo===c)){const b=bt(d.nome,async()=>{await manda('selecionar',{id:d.id});aba='controle';folha='';le()},d.info);
         nos.push(linha(b,bi('lapis','Editar: '+d.nome,()=>edita(d))))}}
     $('lDisp').replaceChildren(...nos)}
   $('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
@@ -2455,14 +2933,15 @@ function pintaLista(){
   const falta=est.tv&&est.tv.situacao==='negado';$('bAut').hidden=!falta;if(falta)$('bAut').textContent='Autorizar '+est.aparelhos.find(x=>x.id===est.ativo).nome;
   $('busca').disabled=est.procurando;
   $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 20 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN.';
-  $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg}
+  $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg;
+  $$('.bHs').forEach(b=>b.textContent=est.hs?'Conta Hisense':'Adicionar ar-condicionado Hisense');$('hsNova').hidden=est.hs;$('hsOk').hidden=!est.hs}
 
 /* voz */
 const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,ouviu='';
 const fs=t=>{$('fSit').textContent=t};
 const semMic='Este navegador não escuta voz. Toque no campo abaixo e use o microfone do teclado, ou abra o controle no Chrome.';
 async function pede(t){fs('Fazendo…');$('fTxt').textContent='“'+t+'”';
-  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify({texto:t,agora:minutos()})});const j=await r.json();
+  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify({texto:t,agora:minutos(),central:folha==='aparelhos'})});const j=await r.json();
     fs(r.ok?'Feito':'Não deu');$('fTxt').textContent=r.ok?j.aviso:j.erro;if(r.ok){vibra();$('cv').value=''}}
   catch(e){fs('O programa parou. Abra o Termux e digite: controle')}le()}
 function para(){if(rec){const r=rec;rec=null;r.onend=r.onerror=r.onresult=null;try{r.abort()}catch(e){}}$('fala').classList.remove('ouve')}
@@ -2498,7 +2977,7 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
   pintaHora();
   chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
-  if(mudou('chAr',[a.vertical,a.lados,a.economia]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia']].filter(c=>a[c[0]]!==null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
+  if(mudou('chAr',[est.ativo,a.vertical,a.lados,a.economia,a.silencio,a.rapido,a.dormir]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia'],['silencio','Silencioso'],['rapido','Resfriamento rápido'],['dormir','Dormir']].filter(c=>a[c[0]]!=null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
 
 /* horario do ar */
 let hAcao='desligar',hOcup=false;
@@ -2526,8 +3005,8 @@ const TX={
  negado:['A TV recusou a conexão','Toque em “Tentar de novo” e aceite o pedido que aparecer na tela da TV.'],
  desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
  semRoku:['Roku fora do Wi-Fi','Confira se ele está ligado na tomada e se o celular está no mesmo Wi-Fi que ele. A conexão volta sozinha.'],
- ar:['Lendo o ar-condicionado','Falando com a LG.'],arErro:['Não consegui falar com o ar','']};
-function mostra(v){['espera','controle','numeros','apps','texto','ar','aparelhos','editar','adicionar','conta','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+ ar:['Lendo o ar-condicionado','Leva alguns segundos.'],arErro:['Não consegui falar com o ar','']};
+function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle','numeros','apps','texto','ar','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
   const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
@@ -2538,7 +3017,10 @@ function pinta(){if(!est||parado)return;
   $('energia').hidden=!((s==='conectada'||s==='desligada')&&est.tv.energia!==false||arOk);if(!est.tv)$('alerta').hidden=true;$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
   pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();
   let v=folha;
-  if(!v&&!est.ativo)v='adicionar';
+  if((!v||v==='aparelhos')&&!est.aparelhos.length)v='adicionar';
+  const ini=['aparelhos','adicionar','editar','conta','hisense'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
+  $('troca').setAttribute('aria-label',ini?'Início':'Voltar ao início');
+  if(ini){$('nome').textContent='Controle';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
   if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
   $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
@@ -2560,7 +3042,7 @@ ICONE = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
          '<circle cx="64" cy="31" r="5" fill="#ff6157"/></svg>')
 
 WEBMANIFESTO = json.dumps({
-    "name": "Controle LG", "short_name": "Controle LG", "start_url": "/",
+    "name": "Controle", "short_name": "Controle", "start_url": "/",
     "display": "standalone", "background_color": "#17191c", "theme_color": "#17191c",
     "icons": [{"src": "/icone.svg", "sizes": "any", "type": "image/svg+xml"}],
 })
@@ -2624,6 +3106,31 @@ class Pedido(BaseHTTPRequestHandler):
             self._responder(200, ICONE, "image/svg+xml")
         elif rota == "/manifesto.json":
             self._responder(200, WEBMANIFESTO, "application/manifest+json")
+        elif rota == "/api/icone":
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            tv = self.server.gerente.tvs.get(q.get("tv", [""])[0])
+            r = tv.icone(q.get("app", [""])[0]) if tv else None
+            if not r:
+                return self._responder(404, {"erro": "Sem ícone."})
+            self.send_response(200)
+            for k, v in (("Content-Type", r[1]), ("Content-Length", str(len(r[0]))),
+                         ("Cache-Control", "private, max-age=86400"), ("X-Content-Type-Options", "nosniff")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(r[0])
+        elif rota == "/hisense":            # abre o login na pagina da Hisense
+            self.send_response(302)
+            self.send_header("Location", self.server.gerente.hs.endereco_login())
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        elif rota == "/auth/external/callback":     # volta do login
+            try:
+                self.server.gerente.conectar_hisense(self.path)
+                titulo, texto = "Pronto", "O ar Hisense foi conectado. Volte para o controle."
+            except Falha as e:
+                titulo, texto = "Não deu", str(e)
+            self._responder(200, PAGINA_VOLTA % (titulo, html.escape(texto)), "text/html; charset=utf-8")
         elif rota == "/api/estado":
             self._responder(200, self.server.gerente.estado())
         else:
@@ -2666,13 +3173,17 @@ class Pedido(BaseHTTPRequestHandler):
                 aviso = g.tv().energia()
             elif c == "tentar":
                 if (g.cfg.ativo or "").startswith("ar:"):
-                    g.lg.atualizar(g.ar(), 5)
+                    g.conta(g.ar()).atualizar(g.ar(), 5)
                 else:
                     g.tv().tentar()
             elif c == "ar":
-                g.lg.comandar(g.ar(), d.get("acao"), d.get("valor"))
+                g.conta(g.ar()).comandar(g.ar(), d.get("acao"), d.get("valor"))
             elif c == "lg_conectar":
                 g.conectar_lg(texto_de(d, "token"))
+            elif c == "hs_conectar":
+                g.conectar_hisense(texto_de(d, "link"))
+            elif c == "hs_sair":
+                g.sair_hisense()
             elif c == "lg_sair":
                 g.sair_lg()
             elif c == "procurar":
@@ -2682,16 +3193,16 @@ class Pedido(BaseHTTPRequestHandler):
             elif c == "selecionar":
                 g.selecionar(texto_de(d, "id"))
             elif c == "falar":
-                aviso = g.voz.fazer(texto_de(d, "texto"), d.get("agora"))
+                aviso = g.voz.fazer(texto_de(d, "texto"), d.get("agora"), d.get("central") is True)
             elif c == "horario":
                 acao = d.get("acao")
                 if acao not in ("ligar", "desligar"):
                     raise Falha("Escolha ligar ou desligar.")
                 if d.get("cancelar"):
-                    g.lg.desmarcar(g.ar(), acao)
+                    g.conta(g.ar()).desmarcar(g.ar(), acao)
                     aviso = "Horário cancelado"
                 else:
-                    fim = g.lg.marcar(g.ar(), acao, d.get("em"), d.get("relogio"), d.get("agora"))
+                    fim = g.conta(g.ar()).marcar(g.ar(), acao, d.get("em"), d.get("relogio"), d.get("agora"))
                     aviso = "O ar %s às %s" % ("liga" if acao == "ligar" else "desliga", relogio(fim))
             elif c == "editar":
                 g.editar(texto_de(d, "id"), *(str(d.get(k) or "") for k in ("nome", "comodo", "casa")))
