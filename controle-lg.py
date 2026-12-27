@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Controle LG - controle remoto para TVs LG (webOS), Roku e ar-condicionado LG (ThinQ).
+Controle de Casa - controle remoto para TVs LG (webOS), Roku, ar-condicionado LG (ThinQ) e
+Hisense (ConnectLife) e lampada por infravermelho.
 
 Roda no Termux (Android) ou em qualquer computador com Python 3.8 ou mais novo.
 Nao precisa instalar mais nada. A pagina do controle so abre neste aparelho.
@@ -42,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.13"
+VERSAO = "1.14"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -484,6 +485,7 @@ class TV:
         self._numero = 0
         self._trava = threading.Lock()
         self._acordar_laco = threading.Event()
+        self._chamando = threading.Lock()
         threading.Thread(target=self._rodar, daemon=True).start()
 
     # laco principal -----------------------------------------------------
@@ -815,9 +817,18 @@ class TV:
         macs = self.cfg.get("macs")
         if not macs:
             raise Falha("Ligue a TV pelo botão dela desta vez. Depois eu aprendo a ligar.")
-        acordar(macs, self.cfg["ip"])
-        self._acordar_laco.set()
+        if not self._chamando.locked():
+            threading.Thread(target=self._chamar, args=(macs,), daemon=True).start()
         return "Pedi para a TV ligar"
+
+    def _chamar(self, macs):
+        """Repete o chamado: no Wi-Fi, um so as vezes se perde com a TV dormindo."""
+        with self._chamando:
+            fim = time.time() + 20
+            while time.time() < fim and not self.removida and self.situacao != "conectada":
+                acordar(macs, self.cfg["ip"])
+                self._acordar_laco.set()
+                time.sleep(1.5)
 
     def icone(self, app):
         """Desenho do app, buscado na propria TV."""
@@ -855,7 +866,7 @@ class Roku:
         self.motivo = ""
         self.apps, self.entradas = [], []
         self.volume, self.mudo, self.externo = None, False, False
-        self.eh_tv = False              # TV com Roku embutido (tem volume e liga/desliga)
+        self.eh_tv = bool(cfg.get("eh_tv"))     # TV com Roku embutido (tem volume e liga/desliga)
         self.ligada = True
         self.limitado = False
         self.ativa = threading.Event()
@@ -899,6 +910,7 @@ class Roku:
             else:
                 falhas = 0
                 self.eh_tv = d.get("is-tv") == "true"
+                self._guardar(d)
                 self.ligada = not self.eh_tv or d.get("power-mode") == "PowerOn"
                 self.limitado = d.get("ecp-setting-mode", "").lower() in ("limited", "disabled")
                 self.situacao = "conectada" if self.ligada else "desligada"
@@ -915,6 +927,15 @@ class Roku:
                  for a in raiz.iter("app") if a.get("id")]
         self.entradas = [dict(a, ligada=False) for a in lista if a["id"].startswith("tvinput.")]
         self.apps = [a for a in lista if not a["id"].startswith("tvinput.")]
+
+    def _guardar(self, d):
+        """Guarda o que e preciso para ligar a TV depois que ela dormir."""
+        macs = [d.get(k) or "" for k in ("wifi-mac", "ethernet-mac")]
+        macs = [m for m in macs if len(re.sub("[^0-9a-fA-F]", "", m)) == 12]
+        novo = {"eh_tv": self.eh_tv, "macs": macs or self.cfg.get("macs") or []}
+        if any(self.cfg.get(k) != v for k, v in novo.items()):
+            self.cfg.update(novo)
+            self._salvar()
 
     def _seguir(self):
         """O roteador pode ter trocado o IP do Roku."""
@@ -989,9 +1010,32 @@ class Roku:
     def energia(self):
         if not self.eh_tv:
             raise Falha("Este Roku fica sempre ligado. Desligue a TV em que ele está.")
-        self._http("POST", "keypress/" + ("PowerOff" if self.ligada else "PowerOn"))
+        d = roku_info(self.cfg["ip"])
+        if d and d.get("power-mode") == "PowerOn":
+            self._http("POST", "keypress/PowerOff")
+            self._ja.set()
+            return "Desligando a TV"
+        if d is None and not self.cfg.get("macs"):
+            raise Falha("Desta vez, ligue pelo controle da TV. Depois eu aprendo a ligar daqui.")
+        threading.Thread(target=self._ligar, daemon=True).start()
+        return "Pedi para a TV ligar"
+
+    def _ligar(self):
+        """Dormindo, a TV nao responde a comandos: so acorda com o chamado pela rede."""
+        fim = time.time() + 20
+        while time.time() < fim and not self.removida:
+            d = roku_info(self.cfg["ip"], 1.5)
+            if d and d.get("power-mode") == "PowerOn":
+                break
+            try:
+                if d:
+                    self._http("POST", "keypress/PowerOn")
+                elif self.cfg.get("macs"):
+                    acordar(self.cfg["macs"], self.cfg["ip"])
+            except Falha:
+                pass
+            time.sleep(1.5)
         self._ja.set()
-        return "Desligando a TV" if self.ligada else "Pedi para a TV ligar"
 
     def estado(self):
         botoes = list(self.TECLAS) + (list(self.TECLAS_TV) if self.eh_tv else [])
@@ -2085,6 +2129,7 @@ class Gerente:
         self.lg = ContaLG(self.cfg)
         self.hs = ContaHisense(self.cfg)
         self.ir = Emissores(self.cfg)
+        self._paleta = threading.Lock()
         self.voz = Voz(self)
         self.tvs = {t["id"]: nova_tv(t, self.cfg.salvar) for t in self.cfg.tvs}
         self.procurando = False
@@ -2133,6 +2178,32 @@ class Gerente:
     def conta(self, ident):
         """A conta que cuida deste ar: LG ou Hisense."""
         return self.hs if self._dados("ar:" + ident).get("marca") == "hisense" else self.lg
+
+    def mexer_paleta(self, ident, tempo):
+        """Anda um pouco com a paleta: liga a oscilacao, espera e desliga.
+
+        O ar demora a obedecer, mas demora igual nos dois comandos; por isso o
+        tempo e contado entre os envios.
+        """
+        conta = self.conta(ident)
+        if not self._paleta.acquire(blocking=False):
+            raise Falha("A paleta ainda está mexendo.")
+        try:
+            e = conta.estado(ident)
+            if e["pronto"] and not e["ligado"]:
+                raise Falha("Ligue o ar primeiro.")
+            inicio = time.time()
+            if not e.get("vertical"):
+                conta.comandar(ident, "vertical", True)
+                time.sleep(max(0, tempo - (time.time() - inicio)))
+            for vez in range(4):
+                try:
+                    return conta.comandar(ident, "vertical", False)
+                except Falha:
+                    time.sleep(1)
+            raise Falha("Não consegui parar a paleta. Desligue a oscilação aqui embaixo.")
+        finally:
+            self._paleta.release()
 
     def ar(self):
         tipo, _, ident = (self.cfg.ativo or "").partition(":")
@@ -2189,7 +2260,7 @@ class Gerente:
             raise Falha("Use o endereço da TV dentro da sua rede, como 192.168.0.50")
         ip = str(end)
         achada = next((a for a in self.achadas if a["ip"] == ip), None) \
-            or _testar_roku(ip) or {"ip": ip}
+            or _testar_roku(ip) or _testar_roku(ip) or {"ip": ip}      # um Roku lento nao pode virar TV LG
         cfg = next((t for t in self.cfg.tvs if self._mesma(t, achada)), None)
         if cfg is None:
             cfg = {"id": uuid.uuid4().hex[:8], "ip": ip,
@@ -2604,10 +2675,17 @@ class Voz:
             return ", ".join(fala) or "O ar não informou a temperatura"
         if tem("paleta|aleta|palheta") and tem(r"sobe|subir|suba|levanta\w*|cima|desce|descer|desca|abaix\w+|baixa|baixo"):
             if not e.get("paleta"):
-                raise Falha("Este ar só oscila a paleta. Diga: oscilar, e depois: parar de oscilar.")
+                raise Falha("Este ar não deixa escolher se a paleta sobe ou desce. Diga: mexe a paleta.")
             rumo = "cima" if tem(r"sobe|subir|suba|levanta\w*|cima") else "baixo"
             manda("paleta", rumo)
             return "Paleta um pouco para " + rumo
+        if tem("paleta|aleta|palheta") and e["vertical"] is not None:
+            if desligar:
+                manda("vertical", False)
+                return "Paleta parada"
+            if tem(r"mexe\w*|mexa|anda|ande|ajusta\w*|move\w*|muda\w*"):
+                self.g.mexer_paleta(i, 3 if tem("mais|bastante|muito") else 1)
+                return "Mexi a paleta"
         if tem(r"oscila\w*|balanca\w*|girar?"):
             if e["vertical"] is None and e["lados"] is None:
                 raise Falha("Este ar não muda a oscilação pelo aplicativo.")
@@ -2905,7 +2983,7 @@ def aplicar_atualizacao(codigo):
     """Confere a versao nova, guarda a atual e troca. Devolve a mensagem."""
     nova = numero_versao(codigo)
     if not nova or "class Gerente" not in codigo:
-        raise Falha("Esse arquivo não é o Controle LG.")
+        raise Falha("Esse arquivo não é o Controle de Casa.")
     if nova == numero_versao('VERSAO = "%s"' % VERSAO):
         return "Você já está na versão mais nova.", False
     if nova < numero_versao('VERSAO = "%s"' % VERSAO):
@@ -2943,7 +3021,7 @@ PAGINA = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#17191c">
-<title>Controle LG</title>
+<title>Controle de Casa</title>
 <link rel="icon" href="/icone.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifesto.json">
 <style>
@@ -3112,7 +3190,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 </svg>
 
 <header>
-<button id="troca"><b><svg id="seta" aria-hidden="true"><use href="#i-e"/></svg><span id="nome">Controle</span></b><span id="sit" role="status">Abrindo</span></button>
+<button id="troca"><b><svg id="seta" aria-hidden="true"><use href="#i-e"/></svg><span id="nome">Controle de Casa</span></b><span id="sit" role="status">Abrindo</span></button>
 <button id="mic" class="red" aria-label="Falar um comando"><svg><use href="#i-mic"/></svg></button>
 <button id="engrenagem" class="red" aria-label="Ajustes do controle"><svg><use href="#i-aj"/></svg></button>
 <button id="energia" class="red" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button>
@@ -3182,7 +3260,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <p id="arErro" class="dica" style="color:#ff9b94" role="alert"></p>
 <h2 id="hModo">Modo</h2><div id="arModos" class="chips"></div>
 <h2 id="hVento">Vento</h2><div id="arVentos" class="chips"></div>
-<div id="arPal" hidden><h2>Direção do vento</h2><div class="l c2"><button data-p="cima" aria-label="Subir a paleta"><svg><use href="#i-u"/></svg></button><button data-p="baixo" aria-label="Descer a paleta"><svg><use href="#i-d"/></svg></button></div><p class="dica" id="palTxt" aria-live="polite"></p></div>
+<div id="arPal" hidden><h2>Direção do vento</h2><div class="l c2"><button data-p="cima" aria-label="Subir a paleta"><svg><use href="#i-u"/></svg></button><button data-p="baixo" aria-label="Descer a paleta"><svg><use href="#i-d"/></svg></button></div><div class="l c2" id="palMexe"><button data-m="1">Mexer um pouco</button><button data-m="3">Mexer mais</button></div><p class="dica" id="palTxt" aria-live="polite"></p></div>
 <div id="arChaves" class="lista" style="margin-top:6px"></div>
 <div id="arHora" class="lista" style="gap:10px"><h2>Horário</h2>
 <div id="hMarcas" class="lista"></div>
@@ -3495,10 +3573,14 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
   pintaHora();
   chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
-  {const p=a.paleta;$('arPal').hidden=!p&&a.vertical==null;$$('[data-p]').forEach(b=>b.parentElement.hidden=!p);$('palTxt').textContent=p?(p.lugar?'Altura '+p.lugar+' de '+p.total+', contando de cima':'Oscilando. Toque em uma seta para parar e escolher a altura.'):'Para deixar a paleta parada, ligue a oscilação e desligue quando ela chegar onde você quer.'}
+  {const p=a.paleta,o=a.vertical===true;$('arPal').hidden=!p&&a.vertical==null;$$('[data-p]').forEach(b=>b.parentElement.hidden=!p);$('palMexe').hidden=!!p;
+   const[x,y]=$$('[data-m]');x.textContent=mexendo?'Mexendo…':o?'Parar aqui':'Mexer um pouco';y.hidden=o&&!mexendo;x.disabled=y.disabled=mexendo;
+   $('palTxt').textContent=p?(p.lugar?'Altura '+p.lugar+' de '+p.total+', contando de cima':'Oscilando. Toque em uma seta para parar e escolher a altura.'):o&&!mexendo?'Toque em Parar aqui um pouco antes do ponto que você quer.':'Toque até a paleta chegar onde você quer. Se passar, continue tocando que ela volta.'}
   if(mudou('chAr',[est.ativo,a.vertical,a.lados,a.economia,a.silencio,a.rapido,a.dormir]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia'],['silencio','Silencioso'],['rapido','Resfriamento rápido'],['dormir','Dormir']].filter(c=>a[c[0]]!=null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
 
 $$('[data-p]').forEach(b=>b.onclick=()=>ar('paleta',b.dataset.p));
+let mexendo=false;
+$$('[data-m]').forEach(b=>b.onclick=async()=>{if(mexendo)return;vibra();if(est.ar.vertical)return ar('vertical',false);mexendo=true;pintaAr();try{await manda('paleta',{mais:b.dataset.m==='3'})}finally{mexendo=false;await le();if(est.ar&&est.ar.pronto)pintaAr()}});
 
 /* horario do ar */
 let hAcao='desligar',hOcup=false;
@@ -3536,7 +3618,7 @@ function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');i
 function pinta(){if(!est||parado)return;
   const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto,luz=est.tipo==='ir'&&!!est.ir;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
-  $('nome').textContent=d?d.nome:'Controle LG';
+  $('nome').textContent=d?d.nome:'Controle de Casa';
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
   $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
   if(d&&d.comodo)$('sit').textContent=d.comodo+' · '+$('sit').textContent;
@@ -3546,8 +3628,8 @@ function pinta(){if(!est||parado)return;
   if((!v||v==='aparelhos')&&!est.aparelhos.length)v='adicionar';
   const ini=['aparelhos','adicionar','editar','conta','hisense','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
-  if(ini){$('nome').textContent='Controle';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
-  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  if(ini){$('nome').textContent='Controle de Casa';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
+  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'&&!est.tv.energia?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
   $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
@@ -3568,7 +3650,7 @@ ICONE = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
          '<circle cx="64" cy="31" r="5" fill="#ff6157"/></svg>')
 
 WEBMANIFESTO = json.dumps({
-    "name": "Controle", "short_name": "Controle", "start_url": "/",
+    "name": "Controle de Casa", "short_name": "Controle de Casa", "start_url": "/",
     "display": "standalone", "background_color": "#17191c", "theme_color": "#17191c",
     "icons": [{"src": "/icone.svg", "sizes": "any", "type": "image/svg+xml"}],
 })
@@ -3691,6 +3773,8 @@ class Pedido(BaseHTTPRequestHandler):
                     g.conta(g.ar()).atualizar(g.ar(), 5)
                 else:
                     g.tv().tentar()
+            elif c == "paleta":
+                g.mexer_paleta(g.ar(), 3 if d.get("mais") is True else 1)
             elif c == "ar":
                 g.conta(g.ar()).comandar(g.ar(), d.get("acao"), d.get("valor"))
             elif c == "luz":
@@ -3845,7 +3929,7 @@ def main():
         servidor.gerente = Gerente(ip)
     except Falha as e:
         sys.exit(str(e))
-    print("\n  Controle LG aberto em  %s\n" % url)
+    print("\n  Controle de Casa aberto em  %s\n" % url)
     print("  Deixe esta janela aberta enquanto usa o controle.")
     print("  Para fechar: Ctrl+C")
     if comando:
