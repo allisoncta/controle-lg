@@ -30,4 +30,4 @@ O token da LG, o acesso da Hisense, as TVs e os ajustes ficam só no celular, em
 
 ## Créditos
 
-O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense segue o HomeAssistantPlugin, publicado pela Hisense (licença MIT).
+O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense não é oficial e segue o connectlife-api-connector (licença MIT).

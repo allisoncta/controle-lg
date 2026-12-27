@@ -17,15 +17,12 @@ como o aiowebostv (licenca Apache 2.0).
 """
 
 import base64
-import email.utils
 import hashlib
-import hmac
-import html
-import http.client
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -44,7 +41,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.7"
+VERSAO = "1.8"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -517,12 +514,6 @@ class TV:
                 self._desligar_conexao()
             if self.ativa.is_set():
                 self._acordar_laco.wait(pausa)
-
-    def icone(self, app):
-        if not any(a["id"] == app for a in self.apps):
-            return None
-        return baixar_icone("http://%s:%d/query/icon/%s" % (
-            self.cfg["ip"], PORTA_ROKU, urllib.parse.quote(app, safe="")))
 
     def ativar(self):
         if not self.ativa.is_set():
@@ -1385,19 +1376,36 @@ class ContaLG:
 
 # --------------------------------------- Ar-condicionado Hisense (ConnectLife)
 
-# Acesso que a propria Hisense publicou para programas de casa inteligente
-# (github.com/Connectlife-LLC/HomeAssistantPlugin, licenca MIT). O login e feito
-# na pagina dela; a senha nunca passa por este programa.
-HS_ID = "9793620883275788"
-HS_SEGREDO = "7h1m3gZVlILyBvIFBNmzXwoFYLhkGqG9NQd2jBzuZCqJKCTyCtYwQtXi4tVBjg9B"
-HS_LOGIN = os.environ.get("CONTROLE_HS_LOGIN", "https://oauth.hijuconn.com")
-HS_API = os.environ.get("CONTROLE_HS_API", "https://juapi-3rd.hijuconn.com")
-HS_VOLTA = "https://my.home-assistant.io/redirect/oauth"
+# A Hisense nao tem acesso oficial para programas. Este e o caminho do app
+# ConnectLife, mapeado pela comunidade (github.com/bilan/connectlife-api-connector,
+# licenca MIT). As chaves sao do app, iguais para todos, e nao da conta de ninguem.
+HS_CONTA = os.environ.get("CONTROLE_HS", "https://accounts.eu1.gigya.com")
+HS_LOGIN = os.environ.get("CONTROLE_HS", "https://oauth.hijuconn.com")
+HS_API = os.environ.get("CONTROLE_HS", "https://clife-eu-gateway.hijuconn.com")
+HS_SITE = "4_yhTWQmHFpZkQZDSV1uV-_A"
+HS_ID = "5065059336212"
+HS_SEGREDO = "07swfKgvJhC3ydOUS9YV_SwVz0i4LKqlOLGNUukYHVMsJRF1b-iWeUGcNlXyYCeK"
+HS_VOLTA = "https://api.connectlife.io/swagger/oauth2-redirect.html"
+HS_APP = "47110565134383"
+HS_APP_SEGREDO = "yOzhz6junYno-nmULM3Wr7PU_dpSZN22ZdluvVWZ4uW5ZwwG8fIGCHTbrhcnU-iv"
+HS_SUFIXO = "D9519A4B756946F081B7BB5B5E8D1197"
+HS_CHAVE = int(os.environ.get("CONTROLE_HS_CHAVE") or (
+    "cb25ab346eaae3be47207bbbb0c56ebc7a1feaf9603de8b19b16b810bfd4b2f56f1cfcf7dcd9d6a107ad42a8adf5304d"
+    "cd48cc5f0d0a958f4f5cce22a8751453e752c8d0ead636562222760b615c729a6cc09b4828bdcd44c16f4fd3c587a365"
+    "3ffe0551c40aa2380a15b17b29a71c24f2981e5c1a3bbaa0a088cbc401e548e5c6a6e70970e90fcd3d84aac4959d6f2c"
+    "9fc91e9ef3668215c36b2860c6c87a032c4ae247a12699449e65ff89809f36815792719c2ea15661c720073ddfc9bbf1"
+    "df40bfd08814d7df342fc42c500bf97ac66637cba09db4602d1c4a46591040bc5002264c65d293031ebae587e54f760c"
+    "1c9bc4144f1cd97160a311f348c73807"), 16)
 HS_MODOS = {"0": "FAN", "1": "HEAT", "2": "COOL", "3": "AIR_DRY", "4": "AUTO"}
 HS_VENTOS = {"0": "AUTO", "5": "LOW", "6": "LOW_MID", "7": "MID", "8": "MID_HIGH", "9": "HIGH"}
 HS_CHAVES = {"vertical": "t_up_down", "lados": "t_left_right", "economia": "t_eco",
              "silencio": "t_fan_mute", "rapido": "t_super", "dormir": "t_sleep"}
-HS_ENTRAR = "A Hisense pediu para entrar de novo. Abra a lista de aparelhos e toque em Conta Hisense."
+HS_ENTRAR = ("A Hisense pediu para entrar de novo. Na tela inicial, toque em "
+             "Adicionar ar-condicionado Hisense e entre com a senha.")
+
+
+class LoginRecusado(Falha):
+    """A Hisense nao aceita mais este acesso: precisa entrar de novo."""
 
 
 class ContaHisense:
@@ -1410,33 +1418,32 @@ class ContaHisense:
         self._fora = set()      # ares sem Wi-Fi
         self._valores = {}      # (tipo, recurso) -> {propriedade: valores aceitos}
         self._lido = 0
-        self._pedido = ("", 0)  # login em andamento: (codigo de seguranca, hora)
         self._trava = threading.Lock()
         self._trava_token = threading.RLock()
 
     # login --------------------------------------------------------------
-    def endereco_login(self):
-        self._pedido = (uuid.uuid4().hex, time.time())
-        return HS_LOGIN + "/login?" + urllib.parse.urlencode({
-            "response_type": "code", "client_id": HS_ID, "redirect_uri": HS_VOLTA,
-            "state": self._pedido[0]})
-
-    def conectar(self, link):
-        """Termina o login com o endereco para onde a pagina da Hisense voltou."""
-        for _ in range(3):                  # o codigo pode vir dentro de outro endereco
-            codigo = re.search(r"[?&]code=([^&#\s]+)", link)
-            estado = re.search(r"[?&]state=([^&#\s]+)", link)
-            if codigo and estado:
-                break
-            link = urllib.parse.unquote(link)
-        if not codigo or not estado:
-            raise Falha("Esse link não é o do login. Copie o endereço da página que abriu depois de entrar.")
-        esperado, hora = self._pedido
-        if not esperado or urllib.parse.unquote(estado[1]) != esperado or time.time() - hora > 1800:
-            raise Falha("Esse link é de uma tentativa antiga. Toque em Entrar na conta e faça de novo.")
-        self._guardar(self._token({"grant_type": "authorization_code",
-                                   "code": urllib.parse.unquote(codigo[1])}), nova=True)
-        self._pedido = ("", 0)
+    def conectar(self, email, senha):
+        """Entra com a conta do ConnectLife. A senha nao fica guardada."""
+        c = self._formulario(HS_CONTA + "/accounts.login",
+                             {"loginID": email.strip(), "password": senha, "APIKey": HS_SITE})
+        cod = str(c.get("errorCode") or 0)
+        if cod in ("403042", "403043", "403047"):
+            raise Falha("E-mail ou senha não conferem. Use a senha do ConnectLife, não a do Gmail.")
+        if cod == "206001":
+            raise Falha("Abra o app ConnectLife e aceite os termos novos. Depois tente de novo.")
+        if cod == "403120":
+            raise Falha("A Hisense bloqueou a conta por enquanto, por muitas tentativas. Espere um pouco.")
+        if cod != "0":
+            raise Falha("A Hisense não aceitou o login (código %s)." % cod)
+        try:
+            passe = self._formulario(HS_CONTA + "/accounts.getJWT", {
+                "APIKey": HS_SITE, "login_token": c["sessionInfo"]["cookieValue"]})["id_token"]
+            codigo = self._pedir_token("/oauth/authorize", json.dumps({
+                "client_id": HS_ID, "redirect_uri": HS_VOLTA, "idToken": passe, "response_type": "code",
+                "thirdType": "CDC", "thirdClientId": c["UID"]}).encode(), "application/json")["code"]
+        except (KeyError, TypeError):
+            raise Falha("O login entrou, mas a Hisense não liberou o acesso. Tente de novo mais tarde.")
+        self._guardar(self._token({"grant_type": "authorization_code", "code": codigo}), nova=True)
         try:
             ares = self._listar()
             if not ares:
@@ -1460,21 +1467,32 @@ class ContaHisense:
         self._estados.clear()
         self.cfg.salvar()
 
-    def _token(self, dados):
-        dados = dict(dados, client_id=HS_ID, client_secret=HS_SEGREDO, redirect_uri=HS_VOLTA)
-        req = urllib.request.Request(HS_LOGIN + "/oauth/token", urllib.parse.urlencode(dados).encode(),
-                                     {"User-Agent": "controle-lg", "Accept": "application/json"})
+    @staticmethod
+    def _enviar(url, corpo, tipo):
+        req = urllib.request.Request(url, corpo, {
+            "User-Agent": "controle-lg", "Accept": "application/json", "Content-Type": tipo})
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
-                t = json.loads(r.read() or b"{}")
+                d = json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             if 400 <= e.code < 500:
-                raise Falha(HS_ENTRAR)
+                raise LoginRecusado(HS_ENTRAR)
             raise Falha("A Hisense está fora do ar agora. Tente mais tarde.")
         except (OSError, ValueError):
             raise Falha("Não consegui falar com a Hisense. Confira a internet do celular.")
-        if not isinstance(t, dict) or not t.get("access_token"):
-            raise Falha(HS_ENTRAR)
+        return d if isinstance(d, dict) else {}
+
+    def _formulario(self, url, dados):
+        return self._enviar(url, urllib.parse.urlencode(dados).encode(), "application/x-www-form-urlencoded")
+
+    def _pedir_token(self, caminho, corpo, tipo):
+        return self._enviar(HS_LOGIN + caminho, corpo, tipo)
+
+    def _token(self, dados):
+        t = self._formulario(HS_LOGIN + "/oauth/token", dict(
+            dados, client_id=HS_ID, client_secret=HS_SEGREDO, redirect_uri=HS_VOLTA))
+        if not t.get("access_token"):
+            raise LoginRecusado(HS_ENTRAR)
         return t
 
     def _guardar(self, t, nova=False):
@@ -1484,8 +1502,7 @@ class ContaHisense:
         except (TypeError, ValueError):
             dura = 3600
         self.cfg.hs = {"token": t["access_token"], "renova": t.get("refresh_token") or antes.get("renova", ""),
-                       "vence": time.time() + dura - 120,
-                       "fonte": self.cfg.hs.get("fonte") or "td001002000" + uuid.uuid4().hex}
+                       "vence": time.time() + dura - 120}
         self.cfg.salvar()
 
     def _acesso(self, recusado=None):
@@ -1497,43 +1514,45 @@ class ContaHisense:
             if h["token"] == recusado or time.time() >= h.get("vence", 0):
                 if not h.get("renova"):
                     raise Falha(HS_ENTRAR)
-                self._guardar(self._token({"grant_type": "refresh_token", "refresh_token": h["renova"]}))
+                try:
+                    self._guardar(self._token({"grant_type": "refresh_token", "refresh_token": h["renova"]}))
+                except LoginRecusado:
+                    self.cfg.hs = {}        # a tela volta a pedir a senha; os ares ficam na lista
+                    self.cfg.salvar()
+                    raise
             return self.cfg.hs["token"]
 
     # pedidos ------------------------------------------------------------
+    @staticmethod
+    def _assinar(corpo):
+        """Assinatura que o app manda: SHA-256 dos campos, cifrado com a chave publica (RSA PKCS#1 v1.5)."""
+        texto = "&".join("%s=%s" % (k, json.dumps(v, separators=(",", ":")) if isinstance(v, (dict, list)) else v)
+                         for k, v in sorted(corpo.items()))
+        resumo = hashlib.sha256((texto + HS_SUFIXO).encode()).digest()
+        tam = (HS_CHAVE.bit_length() + 7) // 8
+        enche = bytes(secrets.randbelow(255) + 1 for _ in range(tam - 3 - len(resumo)))
+        bloco = int.from_bytes(b"\0\2" + enche + b"\0" + resumo, "big")
+        return base64.b64encode(pow(bloco, 65537, HS_CHAVE).to_bytes(tam, "big")).decode()
+
     def _http(self, metodo, caminho, dados=None, tentativa=0, recusado=None):
         token = self._acesso(recusado)
-        corpo = dict(dados or {}, timeStamp=str(int(time.time() * 1000)), version="8.1", languageId="1",
-                     timezone="UTC", randStr=uuid.uuid4().hex, appId=HS_ID,
-                     sourceId=self.cfg.hs["fonte"], platformId=5)
-        # http.client em vez de urllib: mantem as maiusculas do cabecalho accessToken
-        base = urllib.parse.urlsplit(HS_API)
-        alvo, texto = base.path + caminho, ""
-        cab = {"User-Agent": "controle-lg", "Content-Type": "application/json", "hi-params-encrypt": HS_ID}
+        corpo = {"accessToken": token, "appId": HS_APP, "appSecret": HS_APP_SEGREDO, "languageId": "1",
+                 "randStr": secrets.token_hex(16), "timeStamp": str(int(time.time() * 1000)),
+                 "timezone": "1.0", "version": "5.0", **(dados or {})}
+        corpo["sign"] = self._assinar(corpo)
+        url, envio, cab = HS_API + caminho, None, {"User-Agent": "controle-lg", "Accept": "application/json"}
         if metodo == "GET":
-            alvo += "?" + "&".join("%s=%s" % kv for kv in corpo.items())
-            cab["accessToken"] = token
+            url += "?" + urllib.parse.urlencode(corpo)
         else:
-            texto = json.dumps(dict(corpo, accessToken=token))
-        data = email.utils.formatdate(usegmt=True)
-        assinar = "%s\n%s %s\ndate: %s\nhi-params-encrypt: %s\n" % (HS_ID, metodo, alvo, data, HS_ID)
-        b64 = lambda b: base64.b64encode(b).decode()
-        cab.update({
-            "Date": data, "Digest": "SHA-256=" + b64(hashlib.sha256(texto.encode()).digest()),
-            "Authorization": 'Signature signature="%s", keyId="%s",algorithm="hmac-sha256", '
-                             'headers="@request-target date hi-params-encrypt"'
-                             % (b64(hmac.new(HS_SEGREDO.encode(), assinar.encode(), hashlib.sha256).digest()), HS_ID)})
-        Conexao = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
-        con = Conexao(base.netloc, timeout=20)
+            envio = json.dumps(corpo).encode()
+            cab["Content-Type"] = "application/json"
         try:
-            con.request(metodo, alvo, texto.encode() if texto else None, cab)
-            r = con.getresponse()
-            bruto, situacao = r.read(), r.status
-            resp = json.loads(bruto) if situacao == 200 else {}
-        except (OSError, ValueError, http.client.HTTPException):
+            with urllib.request.urlopen(urllib.request.Request(url, envio, cab, method=metodo), timeout=20) as r:
+                situacao, resp = 200, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            situacao, resp = e.code, {}
+        except (OSError, ValueError):
             raise Falha("Não consegui falar com a Hisense. Confira a internet do celular.")
-        finally:
-            con.close()
         if situacao == 401 and tentativa < 1:
             return self._http(metodo, caminho, dados, 1, token)
         if situacao != 200 or not isinstance(resp, dict):
@@ -1836,8 +1855,8 @@ class Gerente:
         self.lg.conectar(token)
         self.selecionar(next("ar:" + a["id"] for a in self.cfg.ares if not a.get("marca")))
 
-    def conectar_hisense(self, link):
-        self.selecionar(self.hs.conectar(link))
+    def conectar_hisense(self, email, senha):
+        self.selecionar(self.hs.conectar(email, senha))
 
     def sair_hisense(self):
         self.hs.sair()
@@ -2461,13 +2480,6 @@ def reiniciar():
 
 # ----------------------------------------------------------------- Pagina
 
-PAGINA_VOLTA = """<!DOCTYPE html><html lang="pt-BR"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width"><title>Controle</title>
-<body style="background:#17191c;color:#f3f1ec;font:18px/1.5 sans-serif;margin:0;padding:48px 24px">
-<h1 style="margin:0 0 12px">%s</h1><p style="margin:0 0 28px">%s</p>
-<a href="/" style="display:block;background:#f3f1ec;color:#17191c;padding:16px;border-radius:16px;
-text-align:center;text-decoration:none;font-weight:600">Abrir o controle</a></body></html>"""
-
 PAGINA = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -2748,12 +2760,10 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <section id="v-hisense" hidden>
 <div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ar-condicionado Hisense</h1></div>
 <div id="hsNova" class="lista" style="gap:14px">
-<p>O ar já precisa estar no app ConnectLife. Você entra na página da própria Hisense, e a senha não passa por este controle.</p>
-<a href="/hisense" target="_blank" class="botao">1. Entrar na conta</a>
-<p>2. Depois de entrar, abre uma página chamada <b>My Home Assistant</b>. É só a página de volta, você não precisa instalar nada.</p>
-<p>3. Nela, segure o dedo no <b>endereço</b>, no alto da tela, e copie. Volte aqui e cole.</p>
-<form id="fHs" class="lista"><label for="hsL" class="dica">Endereço copiado</label><input type="text" id="hsL" autocomplete="off" placeholder="https://my.home-assistant.io/…"><button class="pri" id="bHs">Conectar</button></form>
-<p class="dica">O acesso fica guardado só neste celular. Não mande esse endereço para ninguém.</p>
+<p>Entre com a mesma conta do app ConnectLife. O ar já precisa estar nele.</p>
+<form id="fHs" class="lista"><label for="hsE" class="dica">E-mail</label><input type="text" id="hsE" inputmode="email" autocapitalize="none" autocomplete="username"><label for="hsS" class="dica">Senha do ConnectLife</label><input type="password" id="hsS" autocomplete="current-password"><button class="pri" id="bHs">Conectar</button></form>
+<p class="dica">Se você entra nele pelo Google, crie antes uma senha: no app ConnectLife, saia da conta e toque em “Esqueceu a senha?”.</p>
+<p class="dica">A senha vai direto para a Hisense e não fica guardada aqui.</p>
 </div>
 <div id="hsOk" class="lista" hidden><p>Sua conta Hisense está conectada.</p><button id="sairHs">Desconectar a conta Hisense</button></div>
 </section>
@@ -2875,8 +2885,8 @@ function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=
   const a=est.aparelhos,usados=unicos(a.map(x=>x.comodo));sugere('sC','nc',[...usados,...['Sala','Quarto','Cozinha','Escritório'].filter(c=>!usados.some(u=>u.toLowerCase()===c.toLowerCase()))].slice(0,8));sugere('sK','nk',unicos(a.map(x=>x.casa)))}
 $('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
   $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
-$('fHs').onsubmit=async e=>{e.preventDefault();const v=$('hsL').value.trim();if(!v){avisa('Cole o endereço copiado.');$('hsL').focus();return}
-  $('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{link:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsL').value='';folha=''}le()};
+$('fHs').onsubmit=async e=>{e.preventDefault();const m=$('hsE').value.trim(),v=$('hsS').value;if(!m||!v){avisa('Preencha o e-mail e a senha.');$(m?'hsS':'hsE').focus();return}
+  $('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{email:m,senha:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsS').value='';folha=''}le()};
 $('sairHs').onclick=()=>manda('hs_sair').then(le);
 $('sairLG').onclick=()=>manda('lg_sair').then(le);
 $('favAuto').onclick=()=>ajusta({favoritos:est.ajustes.favoritos===null?autoFav().map(a=>a.nome):null});
@@ -3118,19 +3128,6 @@ class Pedido(BaseHTTPRequestHandler):
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(r[0])
-        elif rota == "/hisense":            # abre o login na pagina da Hisense
-            self.send_response(302)
-            self.send_header("Location", self.server.gerente.hs.endereco_login())
-            self.send_header("Content-Length", "0")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-        elif rota == "/auth/external/callback":     # volta do login
-            try:
-                self.server.gerente.conectar_hisense(self.path)
-                titulo, texto = "Pronto", "O ar Hisense foi conectado. Volte para o controle."
-            except Falha as e:
-                titulo, texto = "Não deu", str(e)
-            self._responder(200, PAGINA_VOLTA % (titulo, html.escape(texto)), "text/html; charset=utf-8")
         elif rota == "/api/estado":
             self._responder(200, self.server.gerente.estado())
         else:
@@ -3181,7 +3178,7 @@ class Pedido(BaseHTTPRequestHandler):
             elif c == "lg_conectar":
                 g.conectar_lg(texto_de(d, "token"))
             elif c == "hs_conectar":
-                g.conectar_hisense(texto_de(d, "link"))
+                g.conectar_hisense(texto_de(d, "email"), texto_de(d, "senha"))
             elif c == "hs_sair":
                 g.sair_hisense()
             elif c == "lg_sair":
