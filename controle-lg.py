@@ -18,6 +18,7 @@ como o aiowebostv (licenca Apache 2.0).
 
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -41,7 +42,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.10"
+VERSAO = "1.12"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -50,6 +51,8 @@ ARQ_CONFIG = os.path.join(PASTA, "config.json")
 PORTA_WSS = int(os.environ.get("CONTROLE_TV_WSS", "3001"))
 PORTA_WS = int(os.environ.get("CONTROLE_TV_WS", "3000"))
 PORTA_ROKU = int(os.environ.get("CONTROLE_ROKU", "8060"))
+PORTA_EMISSOR = int(os.environ.get("CONTROLE_EMISSOR", "8767"))
+ARQ_EMISSOR = os.path.join(PASTA, "emissor.json")
 NO_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
 
 BOTOES = set(
@@ -362,13 +365,11 @@ def acordar(macs, ip):
 # ---------------------------------------------------------- Configuracao
 
 AJUSTES_PADRAO = {
-    "blocos": ["midia", "volume", "atalhos"],
     "favoritos": None,          # None = escolhe os apps mais comuns sozinho
     "cor": "areia",
     "grande": False,
     "vibrar": True,
 }
-BLOCOS = ("volume", "atalhos", "midia", "cores", "numeros")
 CORES = ("areia", "azul", "verde", "laranja", "rosa")
 
 
@@ -390,11 +391,14 @@ class Config:
         self.lg = d.get("lg") or {}
         self.hs = d.get("hisense") or {}
         self.ares = d.get("ares") or []
+        self.emissores = d.get("emissores") or []   # celulares que mandam infravermelho
+        self.infra = d.get("infra") or []           # aparelhos que obedecem por eles
         self.casa = d.get("casa") or ""     # casa mostrada na lista de aparelhos
         self.ajustes = dict(AJUSTES_PADRAO, **(d.get("ajustes") or {}))
-        b = self.ajustes["blocos"]
-        if "direcional" in b or "acoes" in b:       # ate a 1.6 as setas tambem eram um bloco
-            self.ajustes["blocos"] = ["midia"] + [x for x in b if x in BLOCOS and x != "midia"]
+        self.ajustes.pop("blocos", None)    # ate a 1.10 dava para montar os paineis
+
+    def aparelhos(self):
+        return self.tvs + self.ares + self.infra
 
     def salvar(self):
         with self.trava:
@@ -404,17 +408,13 @@ class Config:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"tvs": self.tvs, "ativo": self.ativo, "lg": self.lg,
                            "hisense": self.hs, "ares": self.ares, "casa": self.casa,
+                           "emissores": self.emissores, "infra": self.infra,
                            "ajustes": self.ajustes},
                           f, ensure_ascii=False, indent=1)
             os.replace(tmp, ARQ_CONFIG)
 
     def mudar_ajustes(self, novos):
         a = dict(self.ajustes)
-        if "blocos" in novos:
-            b = novos["blocos"]
-            if not isinstance(b, list) or len(set(map(str, b))) != len(b) or any(x not in BLOCOS for x in b):
-                raise Falha("Ajuste inválido.")
-            a["blocos"] = b
         if "favoritos" in novos:
             f = novos["favoritos"]
             if f is not None and (not isinstance(f, list) or len(f) > 60 or any(
@@ -1755,6 +1755,302 @@ class ContaHisense:
         self._recados[ident] = recado
 
 
+# ----------------------------------------------------------- Infravermelho
+# O celular do controle pode nao ter infravermelho. Um celular antigo que tenha
+# fica no comodo rodando "controle --emissor" e repassa os sinais.
+
+# Botoes do controle de 24 teclas, na ordem do controle. Os tres jogos de codigos
+# sao os que aparecem nas listas publicas para esse tipo de lampada.
+TECLAS_LUZ = ("mais menos desliga liga vermelho verde azul branco "
+              "laranja celeste anil piscar ambar ciano roxo estrobo "
+              "amarelo petroleo rosa suave volta toca avanca troca").split()
+CODIGOS_LUZ = (
+    (0x00, 0xEF, list(range(24))),
+    (0x00, 0xFF, [0x05, 0x04, 0x06, 0x07, 0x09, 0x08, 0x0A, 0x0B, 0x0D, 0x0C, 0x0E, 0x0F,
+                  0x15, 0x14, 0x16, 0x17, 0x19, 0x18, 0x1A, 0x1B, 0x11, 0x10, 0x12, 0x13]),
+    (0x00, 0xFF, [0x09, 0x1D, 0x1F, 0x0D, 0x19, 0x1B, 0x11, 0x15, 0x17, 0x12, 0x16, 0x4D,
+                  0x40, 0x4C, 0x04, 0x00, 0x0A, 0x1E, 0x0E, 0x1A, 0x1C, 0x14, 0x0F, 0x0C]),
+)
+
+
+def pulsos_nec(a, b, comando, repete=1):
+    """Tempos em microssegundos: aceso, apagado, aceso..."""
+    p = [9000, 4500]
+    for byte in (a, b, comando, comando ^ 0xFF):
+        for i in range(8):
+            p += [560, 1690 if byte >> i & 1 else 560]
+    p += [560]
+    p.append(108000 - sum(p))
+    for _ in range(repete):         # e o que o controle manda enquanto o botao fica apertado
+        p += [9000, 2250, 560, 96190]
+    return p
+
+
+class Emissores:
+    """Fala com os celulares que tem infravermelho."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.erro = {}              # aparelho -> ultimo problema
+
+    @staticmethod
+    def _pedir(ip, rota, corpo=None, token="", espera=9):
+        req = urllib.request.Request(
+            "http://%s:%d/%s" % (ip, PORTA_EMISSOR, rota),
+            None if corpo is None else json.dumps(corpo).encode(),
+            {"X-Controle": "1", "X-Token": token, "Content-Type": "application/json"})
+        try:
+            with REDE_LOCAL.open(req, timeout=espera) as r:
+                d = json.loads(r.read(20000))
+        except urllib.error.HTTPError as e:
+            try:
+                texto = str(json.loads(e.read(20000))["erro"])
+            except (ValueError, KeyError, TypeError, OSError):
+                texto = "O celular emissor recusou o pedido."
+            raise Falha(texto)
+        except (OSError, ValueError):
+            raise ConnectionError
+        if not isinstance(d, dict):
+            raise ConnectionError
+        return d
+
+    def _testar(self, ip):
+        try:
+            socket.create_connection((ip, PORTA_EMISSOR), 0.8).close()
+            d = self._pedir(ip, "emissor", espera=3)
+        except (OSError, Falha):
+            return None
+        return {"ip": ip, "uid": str(d["emissor"])} if d.get("emissor") else None
+
+    def procurar(self):
+        ip = meu_ip()
+        if os.environ.get("CONTROLE_EMISSOR_IPS"):
+            alvos = os.environ["CONTROLE_EMISSOR_IPS"].split(",")
+        elif ip and ipaddress.ip_address(ip).is_private and ip.startswith(("192.168.", "172.", "10.0.")):
+            alvos = ["%s.%d" % (ip.rsplit(".", 1)[0], i) for i in range(1, 255)]
+        else:
+            return []
+        with ThreadPoolExecutor(64) as grupo:
+            return [a for a in grupo.map(self._testar, alvos) if a]
+
+    def conectar(self, codigo, ip=""):
+        codigo = re.sub(r"\D", "", codigo)
+        if len(codigo) != 6:
+            raise Falha("O código tem 6 números. Ele aparece no Termux do outro celular.")
+        if ip:
+            try:
+                if not ipaddress.IPv4Address(ip.strip()).is_private:
+                    raise ValueError
+            except ValueError:
+                raise Falha("Esse endereço não parece certo. Exemplo: 192.168.0.50")
+            achados = [a for a in [self._testar(ip.strip())] if a]
+        else:
+            achados = self.procurar()
+        if not achados:
+            raise Falha("Não achei o outro celular. Confira se os dois estão no mesmo Wi-Fi "
+                        "e se o Termux está aberto nele com: controle --emissor")
+        erro = None
+        for a in achados:
+            try:
+                r = self._pedir(a["ip"], "parear", {"codigo": codigo})
+            except Falha as e:
+                erro = e
+                continue
+            except OSError:
+                continue
+            self.cfg.emissores = [x for x in self.cfg.emissores if x["uid"] != a["uid"]] \
+                + [dict(a, token=str(r.get("token", "")))]
+            self.cfg.salvar()
+            return a["uid"]
+        raise erro or Falha("O outro celular não respondeu. Tente de novo.")
+
+    def mandar(self, aparelho, pulsos, freq=38000):
+        em = next((x for x in self.cfg.emissores if x["uid"] == aparelho["emissor"]), None)
+        if not em:
+            raise Falha("Conecte de novo o celular que tem infravermelho.")
+        corpo = {"freq": freq, "pulsos": pulsos}
+        try:
+            try:
+                self._pedir(em["ip"], "enviar", corpo, em["token"])
+            except ConnectionError:
+                # O roteador pode ter dado outro endereco ao celular.
+                novo = next((a for a in self.procurar() if a["uid"] == em["uid"] and a["ip"] != em["ip"]), None)
+                if not novo:
+                    raise Falha("O celular com infravermelho não respondeu. Veja se ele está ligado, "
+                                "no mesmo Wi-Fi e com o Termux aberto.")
+                em["ip"] = novo["ip"]
+                self.cfg.salvar()
+                try:
+                    self._pedir(em["ip"], "enviar", corpo, em["token"])
+                except ConnectionError:
+                    raise Falha("O celular com infravermelho não respondeu.")
+        except Falha as e:
+            self.erro[aparelho["id"]] = str(e)
+            raise
+        self.erro.pop(aparelho["id"], None)
+
+    def luz(self, aparelho, tecla):
+        segura = {"volume_mais": "avanca", "volume_menos": "volta"}
+        nome = segura.get(tecla, tecla)
+        if nome not in TECLAS_LUZ:
+            raise Falha("Pedido inválido.")
+        a, b, codigos = CODIGOS_LUZ[aparelho.get("codigos", 0) % len(CODIGOS_LUZ)]
+        # curto troca a musica; segurando, muda o volume
+        self.mandar(aparelho, pulsos_nec(a, b, codigos[TECLAS_LUZ.index(nome)], 9 if tecla in segura else 1))
+
+
+REDE_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class PedidoEmissor(BaseHTTPRequestHandler):
+    """O lado do celular que tem infravermelho."""
+    protocol_version = "HTTP/1.1"
+    timeout = 15
+
+    def log_message(self, *a):
+        pass
+
+    def _responder(self, codigo, corpo):
+        dados = json.dumps(corpo).encode()
+        self.send_response(codigo)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(dados)))
+        self.end_headers()
+        self.wfile.write(dados)
+
+    def do_GET(self):
+        if self.path == "/emissor":
+            return self._responder(200, {"emissor": self.server.dados["uid"], "versao": VERSAO})
+        self._responder(404, {"erro": "Não encontrado."})
+
+    def do_POST(self):
+        s = self.server
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        # O cabecalho proprio impede que um site aberto no navegador mande pedidos.
+        if not 0 <= n <= 50000 or self.headers.get("X-Controle") != "1":
+            self.close_connection = True
+            return self._responder(403, {"erro": "Acesso negado."})
+        try:
+            d = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(d, dict):
+                raise ValueError
+            if self.path == "/parear":
+                return self._responder(200, {"token": s.parear(str(d.get("codigo")))})
+            if self.path != "/enviar":
+                return self._responder(404, {"erro": "Comando desconhecido."})
+            if not s.conhece(self.headers.get("X-Token") or ""):
+                return self._responder(403, {"erro": "Conecte de novo o celular que tem infravermelho."})
+            s.enviar(d.get("freq"), d.get("pulsos"))
+        except Falha as e:
+            return self._responder(409, {"erro": str(e)})
+        except ValueError:
+            return self._responder(400, {"erro": "Pedido inválido."})
+        self._responder(200, {"ok": True})
+
+
+class ServidorEmissor(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, onde):
+        self.trava = threading.Lock()
+        try:
+            with open(ARQ_EMISSOR, encoding="utf-8") as f:
+                self.dados = json.load(f)
+            self.dados["uid"], self.dados["tokens"]
+        except (OSError, ValueError, KeyError, TypeError):
+            self.dados = {"uid": uuid.uuid4().hex, "tokens": []}
+        super().__init__(onde, PedidoEmissor)
+        self._salvar()
+        self.novo_codigo()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+    def _salvar(self):
+        os.makedirs(PASTA, mode=0o700, exist_ok=True)
+        fd = os.open(ARQ_EMISSOR + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.dados, f)
+        os.replace(ARQ_EMISSOR + ".tmp", ARQ_EMISSOR)
+
+    def novo_codigo(self):
+        self.erros, self.codigo = 0, "%06d" % secrets.randbelow(10 ** 6)
+        print("\n  Codigo para conectar:  %s %s\n" % (self.codigo[:3], self.codigo[3:]), flush=True)
+
+    def parear(self, codigo):
+        with self.trava:
+            if not hmac.compare_digest(codigo.encode(), self.codigo.encode()):
+                self.erros += 1
+                if self.erros >= 5:
+                    self.novo_codigo()
+                    raise Falha("Muitas tentativas. Apareceu um código novo no outro celular.")
+                raise Falha("Esse código não confere. Veja de novo no Termux do outro celular.")
+            token = secrets.token_hex(24)
+            self.dados["tokens"] = (self.dados["tokens"] + [token])[-8:]
+            self._salvar()
+            self.novo_codigo()
+            print("  Conectado. Pode deixar este celular aqui, na tomada.", flush=True)
+            return token
+
+    def conhece(self, token):
+        return any(hmac.compare_digest(token.encode(), t.encode()) for t in self.dados["tokens"])
+
+    def enviar(self, freq, pulsos):
+        certo = lambda v, a, b: isinstance(v, int) and not isinstance(v, bool) and a <= v <= b
+        if not certo(freq, 30000, 60000) or not isinstance(pulsos, list) or not 2 <= len(pulsos) <= 1000 \
+                or not all(certo(p, 1, 500000) for p in pulsos) or sum(pulsos) >= 1950000:
+            raise Falha("Pedido inválido.")
+        with self.trava:
+            saida = comando_ir("termux-infrared-transmit", "-f", str(freq), ",".join(map(str, pulsos)))
+        if saida:
+            raise Falha("O outro celular não conseguiu mandar o sinal: " + saida[:150])
+
+
+def comando_ir(*cmd):
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=7)
+    except FileNotFoundError:
+        raise Falha("Falta instalar o termux-api no outro celular: pkg install termux-api")
+    except subprocess.TimeoutExpired:
+        raise Falha("O aplicativo Termux:API não respondeu no outro celular. "
+                    "Confira se ele está instalado e liberado para iniciar sozinho.")
+    except OSError:
+        raise Falha("O outro celular não conseguiu mandar o sinal.")
+    return (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+
+
+def ser_emissor():
+    """Modo do celular antigo: so recebe pedidos e manda infravermelho."""
+    try:
+        servidor = ServidorEmissor((os.environ.get("CONTROLE_EMISSOR_ONDE", "0.0.0.0"), PORTA_EMISSOR))
+    except OSError:
+        sys.exit("O emissor ja esta aberto neste celular, ou a porta %d esta ocupada." % PORTA_EMISSOR)
+    print("  Este celular agora e o emissor de infravermelho.")
+    print("  Endereco dele no Wi-Fi: %s" % (meu_ip() or "sem Wi-Fi"))
+    try:
+        faixas = comando_ir("termux-infrared-frequencies")
+        if not re.search(r"\d", faixas):
+            print("  ATENCAO: nao achei infravermelho neste celular. " + faixas[:150])
+        else:
+            print("  Infravermelho: pronto.")
+    except Falha as e:
+        print("  ATENCAO: " + str(e))
+    print("  Deixe esta janela aberta. Da proxima vez, digite so:  controle", flush=True)
+    if NO_TERMUX:
+        rodar_comando("termux-wake-lock")
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  Emissor fechado.")
+    finally:
+        if NO_TERMUX:
+            rodar_comando("termux-wake-unlock")
+
+
 # ---------------------------------------------------------------- Gerente
 
 class Gerente:
@@ -1764,6 +2060,7 @@ class Gerente:
         self.cfg = Config()
         self.lg = ContaLG(self.cfg)
         self.hs = ContaHisense(self.cfg)
+        self.ir = Emissores(self.cfg)
         self.voz = Voz(self)
         self.tvs = {t["id"]: nova_tv(t, self.cfg.salvar) for t in self.cfg.tvs}
         self.procurando = False
@@ -1779,7 +2076,8 @@ class Gerente:
         threading.Thread(target=self._cuidar_do_ar, daemon=True).start()
 
     def _ids(self):
-        return ["tv:" + t["id"] for t in self.cfg.tvs] + ["ar:" + a["id"] for a in self.cfg.ares]
+        return ["tv:" + t["id"] for t in self.cfg.tvs] + ["ar:" + a["id"] for a in self.cfg.ares] \
+            + ["ir:" + x["id"] for x in self.cfg.infra]
 
     def _existe(self, ident):
         return ident in self._ids()
@@ -1828,7 +2126,7 @@ class Gerente:
 
     def _dados(self, ident):
         tipo, _, i = ident.partition(":")
-        lista = self.cfg.tvs if tipo == "tv" else self.cfg.ares
+        lista = {"tv": self.cfg.tvs, "ar": self.cfg.ares, "ir": self.cfg.infra}.get(tipo, [])
         return next((d for d in lista if d["id"] == i), {})
 
     @staticmethod
@@ -1839,7 +2137,7 @@ class Gerente:
         return salva["ip"] == achada["ip"]
 
     def ver_casa(self, nome):
-        if nome not in [d.get("casa", "") for d in self.cfg.tvs + self.cfg.ares]:
+        if nome not in [d.get("casa", "") for d in self.cfg.aparelhos()]:
             raise Falha("Essa casa não está mais na lista.")
         self.cfg.casa = nome
         self.cfg.salvar()
@@ -1887,7 +2185,7 @@ class Gerente:
         if not nome:
             raise Falha("Escreva um nome para o aparelho.")
         # "sala" e "Sala" viram o mesmo comodo
-        for o in self.cfg.tvs + self.cfg.ares:
+        for o in self.cfg.aparelhos():
             if o is not d:
                 if o.get("comodo", "").casefold() == comodo.casefold():
                     comodo = o.get("comodo", "")
@@ -1899,11 +2197,36 @@ class Gerente:
 
     def remover(self, ident):
         tipo, _, i = ident.partition(":")
+        if tipo == "ir" and self._existe(ident):
+            self.cfg.infra = [x for x in self.cfg.infra if x["id"] != i]
+            usados = {x["emissor"] for x in self.cfg.infra}
+            self.cfg.emissores = [x for x in self.cfg.emissores if x["uid"] in usados]
+            return self._acertar_ativo()
         if tipo != "tv" or i not in self.tvs:
             raise Falha("Esse aparelho não está mais na lista.")
         self.tvs.pop(i).remover()
         self.cfg.tvs = [t for t in self.cfg.tvs if t["id"] != i]
         self._acertar_ativo()
+
+    def luz(self):
+        tipo, _, ident = (self.cfg.ativo or "").partition(":")
+        if tipo != "ir":
+            raise Falha("Escolha uma lâmpada primeiro.")
+        return self._dados("ir:" + ident)
+
+    def conectar_emissor(self, codigo, ip=""):
+        uid = self.ir.conectar(codigo, ip)
+        d = next((x for x in self.cfg.infra if x["emissor"] == uid), None)
+        if d is None:
+            d = {"id": uuid.uuid4().hex[:8], "tipo": "luz", "emissor": uid, "codigos": 0,
+                 "nome": "Lâmpada", "casa": self.cfg.casa}
+            self.cfg.infra.append(d)
+        self.selecionar("ir:" + d["id"])
+
+    def outro_codigo(self):
+        d = self.luz()
+        d["codigos"] = (d.get("codigos", 0) + 1) % len(CODIGOS_LUZ)
+        self.cfg.salvar()
 
     def conectar_lg(self, token):
         self.lg.conectar(token)
@@ -1923,7 +2246,7 @@ class Gerente:
     def _acertar_ativo(self):
         if not self._existe(self.cfg.ativo):
             self.cfg.ativo = self._primeiro()
-        if self.cfg.casa not in [d.get("casa", "") for d in self.cfg.tvs + self.cfg.ares]:
+        if self.cfg.casa not in [d.get("casa", "") for d in self.cfg.aparelhos()]:
             self.cfg.casa = self._dados(self.cfg.ativo or "").get("casa", "")
         self.cfg.salvar()
         self._ativar()
@@ -1941,13 +2264,16 @@ class Gerente:
             "aparelhos": [dict(lugar(t), id="tv:" + t["id"], info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
                          + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
-                            for a in self.cfg.ares],
+                            for a in self.cfg.ares]
+                         + [dict(lugar(x), id="ir:" + x["id"], info="Lâmpada · infravermelho") for x in self.cfg.infra],
             "casa": self.cfg.casa,
             "procurando": self.procurando,
             "achadas": [a for a in self.achadas
                         if not any(self._mesma(t, a) for t in self.cfg.tvs)],
             "tv": self.tvs[ident].estado() if tipo == "tv" and ident in self.tvs else None,
             "ar": self.conta(ident).estado(ident) if tipo == "ar" else None,
+            "ir": {"erro": self.ir.erro.get(ident), "codigos": self._dados(ativo).get("codigos", 0),
+                   "total": len(CODIGOS_LUZ)} if tipo == "ir" else None,
             "lg": bool(self.cfg.lg.get("token")), "hs": bool(self.cfg.hs.get("token")),
             "ajustes": self.cfg.ajustes,
         }
@@ -1962,7 +2288,7 @@ NUMEROS.update(uma=1, duas=2, catorze=14, meia=6, trinta=30, quarenta=40, cinque
                sessenta=60, setenta=70, oitenta=80, noventa=90, cem=100)
 COMODOS = set("sala quarto cozinha escritorio varanda banheiro suite copa garagem lavanderia "
               "corredor hall quintal area sotao porao".split())
-VERBO = (r"(?:liga|ligar|ligue|desliga|desligar|desligue|abre|abrir|abra|coloca|colocar|coloque|poe|"
+VERBO = (r"(?:acende|acender|acenda|apaga|apagar|apague|pisca|piscar|liga|ligar|ligue|desliga|desligar|desligue|abre|abrir|abra|coloca|colocar|coloque|poe|"
          r"por|bota|botar|muda|mudar|mude|aumenta|aumentar|aumente|diminui|diminuir|diminua|sobe|"
          r"abaixa|abaixar|abaixe|baixa|baixar|pausa|pausar|pause|volta|voltar|vai|tira|silencia|deixa|"
          r"cancela|cancelar|cancele|desmarca|programa|programar|agenda|agendar|"
@@ -2062,7 +2388,7 @@ class Voz:
                 tv.texto(texto)
                 return "Escrevi: " + texto
             # "desliga a tv e o ar" -> "desliga a tv e desliga o ar"
-            dois = re.sub(r"\b(liga|ligar|desliga|desligar)\b((?: (?!e )\w+)+) e (?=(?:[oa] )?(?:ar|tv|televisao)\b)",
+            dois = re.sub(r"\b(liga|ligar|desliga|desligar|apaga|acende)\b((?: (?!e )\w+)+) e (?=(?:[oa] )?(?:ar|tv|televisao|luz|lampada)\b)",
                           r"\1\2 e \1 ", t)
             if dois != t and achar_hora(t, agora):
                 raise Falha("Horário só dá para marcar em um ar por vez. Diga: desliga o ar às 23 horas.")
@@ -2081,26 +2407,28 @@ class Voz:
 
     # quem ---------------------------------------------------------------
     def _aparelhos(self, tipo):
-        lista = self.g.cfg.tvs if tipo == "tv" else self.g.cfg.ares
+        lista = {"tv": self.g.cfg.tvs, "ar": self.g.cfg.ares}.get(tipo) if tipo != "ir" \
+            else getattr(self.g.cfg, "infra", [])
         return [(tipo + ":" + d["id"], d) for d in lista]
 
     def _escolher(self, tipo, t):
         """Acha o aparelho pelo comodo, pelo nome ou pela casa."""
-        rotulo = "TV" if tipo == "tv" else "ar"
+        rotulo = {"tv": "TV", "ar": "ar", "ir": "lâmpada"}[tipo]
         todos = self._aparelhos(tipo)
         if not todos:
             raise Falha("Nenhuma TV foi adicionada ainda." if tipo == "tv"
+                        else "Nenhuma lâmpada foi adicionada ainda." if tipo == "ir"
                         else "Nenhum ar foi adicionado ainda.")
         falado = set(t.split())
         casa = [x for x in todos if x[1].get("casa") and
                 re.search(r"\b%s\b" % re.escape(simples(x[1]["casa"])), t)]
         aqui = casa or [x for x in todos if x[1].get("casa", "") == self.g.cfg.casa] or todos
-        vazias = set("tv lg ar do da de o a condicionado webos televisao 1".split())
+        vazias = set("tv lg ar do da de o a condicionado webos televisao lampada luz luzes 1".split())
 
         def pontos(d):
             return len(falado & (set(simples(d.get("comodo", "") + " " + d["nome"]).split()) - vazias))
 
-        lugares = {p for _, d in self._aparelhos("tv") + self._aparelhos("ar")
+        lugares = {p for _, d in self._aparelhos("tv") + self._aparelhos("ar") + self._aparelhos("ir")
                    for p in simples(d.get("comodo", "")).split()} | COMODOS
         pediu = falado & (lugares - vazias)
         melhor = max(pontos(d) for _, d in aqui)
@@ -2139,7 +2467,14 @@ class Voz:
         fala_ar = tem(r"ar|ar condicionado|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
                       r"horarios?|temporizador|timer|agendamento|esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
         fala_tv = tem(r"tv|teve|televisao|roku|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
-        if fala_ar and not (fala_tv and not tem("ar")):
+        fala_luz = tem(r"luz|luzes|lampada|lampadas|abajur|brilho|acend\w+")
+        if not fala_luz and not fala_ar and not tem("tv|teve|televisao|roku|botao|tecla"):
+            # dentro da tela da lampada basta dizer a cor
+            fala_luz = (antes or ("" if self.central else self.g.cfg.ativo) or "").startswith("ir:") \
+                and self._tecla_luz(t, tem)
+        if fala_luz and not tem("ar|tv|teve|televisao|roku"):
+            tipo = "ir"
+        elif fala_ar and not (fala_tv and not tem("ar")):
             tipo = "ar"
         elif fala_tv or self._destino_tv(t, so_testar=True):
             tipo = "tv"
@@ -2151,12 +2486,12 @@ class Voz:
             tipo = "tv"
         else:
             tipo = ativo or "tv"
-        citou = tem("tv|teve|televisao|roku|ar") or set(t.split()) & COMODOS
+        citou = tem("tv|teve|televisao|roku|ar|luz|lampada") or set(t.split()) & COMODOS
         if antes and antes.startswith(tipo) and not citou:
             ident = antes
         else:
             ident = self._escolher(tipo, t)
-        msg = (self._ar if tipo == "ar" else self._tv)(ident, t, tem, antes == ident)
+        msg = {"ar": self._ar, "ir": self._luz}.get(tipo, self._tv)(ident, t, tem, antes == ident)
         return msg, ident
 
     def _desligar_tudo(self):
@@ -2172,9 +2507,47 @@ class Voz:
         if (self.g.cfg.ativo or "").startswith("tv:") and self.g.tv().situacao == "conectada":
             self.g.tv().energia()
             feitos.append(self.g._dados(self.g.cfg.ativo)["nome"])
+        for ident, d in self._aparelhos("ir"):
+            if d.get("casa", "") == self.g.cfg.casa:
+                try:
+                    self.g.ir.luz(d, "desliga")
+                    feitos.append(d["nome"])
+                except Falha:
+                    pass
         if not feitos:
             return "Não achei nada ligado"
         return "Desliguei: " + ", ".join(feitos)
+
+    # lampada ------------------------------------------------------------
+    @staticmethod
+    def _tecla_luz(t, tem):
+        for frase, tecla, diz in (
+                ("desliga|desligar|desligue|apaga|apagar|apague", "desliga", "apagada"),
+                ("azul claro|azul clara|celeste", "celeste", "azul-claro"), ("anil|indigo|azul escuro", "anil", "anil"),
+                ("vermelh[oa]", "vermelho", "vermelha"), ("verde agua|petroleo", "petroleo", "verde-petróleo"),
+                ("verde", "verde", "verde"), ("azul", "azul", "azul"), ("ciano|turquesa", "ciano", "ciano"),
+                ("branc[oa]", "branco", "branca"), ("laranja", "laranja", "laranja"), ("ambar", "ambar", "âmbar"),
+                ("amarel[oa]", "amarelo", "amarela"), ("rox[oa]|lilas|violeta", "roxo", "roxa"),
+                ("rosa|pink", "rosa", "rosa"), ("estrobo|strobo|estroboscopio", "estrobo", "em estrobo"),
+                ("pisca|piscar|piscando", "piscar", "piscando"), ("suave|fade", "suave", "em troca suave"),
+                (r"mais forte|mais clar[oa]|aumenta\w*|sobe", "mais", "mais forte"),
+                (r"mais frac[oa]|mais escur[oa]|diminui\w*|abaix\w+|baixa", "menos", "mais fraca"),
+                (r"liga|ligar|ligue|acende|acender|acenda", "liga", "acesa")):
+            if tem(frase):
+                return tecla, diz
+        return None
+
+    def _luz(self, ident, t, tem, seguido):
+        if achar_hora(t, self.agora):
+            raise Falha("Horário só dá para marcar no ar.")
+        d, r = self.g._dados(ident), self._tecla_luz(t, tem)
+        if not r:
+            raise Falha("Não entendi o que fazer com a lâmpada. Tente: lâmpada azul.")
+        # a lampada apagada so obedece depois de acesa
+        if r[0] not in ("liga", "desliga") and tem("liga|ligar|ligue|acende|acender|acenda"):
+            self.g.ir.luz(d, "liga")
+        self.g.ir.luz(d, r[0])
+        return "%s %s" % (d["nome"], r[1])
 
     # ar -----------------------------------------------------------------
     def _ar(self, ident, t, tem, seguido):
@@ -2649,6 +3022,7 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .ini #sit::before,.ini #seta{display:none}.ini #troca{cursor:default}#v-aparelhos #fTxt{min-height:0}#v-aparelhos #fTxt:empty{display:none}
 #fSit{text-align:center;color:var(--txt2)}#fTxt{text-align:center;font-size:20px;min-height:54px;overflow-wrap:anywhere}
 #alerta{background:#3d2a1a;color:#ffd9b0;border-radius:14px;padding:12px 14px;font-size:15px;margin:0 0 10px}
+#v-luz button svg{display:block;margin:auto}.tinta{padding:0;display:grid;place-items:center}.tinta i{display:block;width:30px;height:30px;border-radius:50%}
 .bolas{display:flex;gap:10px}
 .bolas button{width:52px;height:52px;min-height:0;border-radius:50%;padding:0;border:4px solid var(--fundo)}
 .bolas button[aria-pressed=true]{box-shadow:0 0 0 3px var(--txt)}
@@ -2784,6 +3158,26 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <p id="hRec" class="dica" role="status"></p><p id="hNota" class="dica"></p></div>
 </section>
 
+<section id="v-luz" hidden>
+<p id="luzErro" class="dica" style="color:#ff9b94" role="alert"></p>
+<div class="l c2"><button data-l="liga" class="pri">Acender</button><button data-l="desliga">Apagar</button></div>
+<h2>Brilho</h2><div class="l c2"><button data-l="menos" aria-label="Diminuir o brilho"><svg><use href="#i-menos"/></svg></button><button data-l="mais" aria-label="Aumentar o brilho"><svg><use href="#i-mais"/></svg></button></div>
+<h2>Cor</h2><div class="l c4" id="luzCores"></div>
+<h2>Efeito</h2><div class="l c2"><button data-l="piscar">Piscar</button><button data-l="estrobo">Estrobo</button><button data-l="suave">Suave</button><button data-l="troca">Trocar cores</button></div>
+<h2>Música</h2><div class="l c3"><button data-l="volta" aria-label="Música anterior"><svg class="ch"><use href="#i-rec"/></svg></button><button data-l="toca" aria-label="Tocar ou pausar"><svg class="ch"><use href="#i-pp"/></svg></button><button data-l="avanca" aria-label="Próxima música"><svg class="ch"><use href="#i-ava"/></svg></button></div>
+<div class="l c2" style="margin-top:10px"><button data-l="volume_menos">Volume −</button><button data-l="volume_mais">Volume +</button></div>
+<h2>Não obedece?</h2><p class="dica" id="luzCod"></p><button id="outroCod">Testar outros códigos</button>
+</section>
+
+<section id="v-emissor" hidden>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Adicionar lâmpada</h1></div>
+<div class="lista" style="gap:14px">
+<p>A lâmpada obedece a infravermelho. Se este celular não tem, use um antigo que tenha, como um Xiaomi, parado no mesmo cômodo.</p>
+<ol><li>No celular antigo, abra o Termux e digite <b>controle --emissor</b></li><li>Deixe os dois no mesmo Wi-Fi.</li><li>Digite aqui o código de 6 números que aparecer nele.</li></ol>
+<form id="fEm" class="lista"><label for="emC" class="dica">Código</label><input type="text" id="emC" inputmode="numeric" autocomplete="off" maxlength="7" placeholder="000 000"><label for="emI" class="dica">Endereço (só se ele não for achado)</label><input type="text" id="emI" inputmode="decimal" autocomplete="off" placeholder="192.168.0.50"><button class="pri" id="bEm">Conectar</button></form>
+</div>
+</section>
+
 <section id="v-aparelhos" hidden>
 <div id="vozBox" class="lista" style="gap:14px">
 <button id="fala" aria-label="Tocar para falar"><svg><use href="#i-mic"/></svg></button>
@@ -2795,6 +3189,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button data-ir="adicionar">Adicionar TV ou Roku</button>
 <button data-ir="conta" id="bConta">Adicionar ar-condicionado LG</button>
 <button data-ir="hisense" class="bHs">Adicionar ar-condicionado Hisense</button>
+<button data-ir="emissor" id="bLuz">Adicionar lâmpada (infravermelho)</button>
 </section>
 
 <section id="v-editar" hidden>
@@ -2842,13 +3237,11 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <section id="v-voz" hidden>
 <div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Falar um comando</h1></div>
-<p class="dica">Exemplos: “liga o ar do quarto e coloca em 22 graus”, “abre a Netflix na sala”, “volume em 10”, “canal 4”, “desliga o ar às 3 da manhã”, “desliga tudo”.</p>
+<p class="dica">Exemplos: “liga o ar do quarto e coloca em 22 graus”, “abre a Netflix na sala”, “volume em 10”, “canal 4”, “desliga o ar às 3 da manhã”, “lâmpada azul”, “desliga tudo”.</p>
 </section>
 
 <section id="v-ajustes" hidden>
 <div class="topo"><button class="red" id="voltaAj" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ajustes</h1></div>
-<h2>Painéis do controle da TV</h2><p class="dica">São os que passam para o lado. Ligue os que você quer e use as setas para mudar a ordem.</p><div id="lBlocos" class="lista"></div>
-<h2>Atalhos de apps</h2><button id="favAuto" class="chave">Escolher os apps sozinho</button><p class="dica">Para escolher você mesmo, toque nas estrelas da aba Apps.</p>
 <h2>Aparência</h2><div class="bolas" id="cores"></div>
 <button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
 <h2>Atualização</h2><p class="dica" id="pVer"></p><button id="atualiza" class="pri">Atualizar o controle</button>
@@ -2881,9 +3274,7 @@ const NUM=()=>'<div class="l c3 num">'+['1','2','3','4','5','6','7','8','9','–
 const COR=()=>'<div class="l c4 cor">'+[['RED','vermelho','#ff6157'],['GREEN','verde','#3fb984'],['YELLOW','amarelo','#f3cc3a'],['BLUE','azul','#6fa0f0']].map(c=>`<button data-b="${c[0]}" aria-label="Botão ${c[1]}"><i style="background:${c[2]}"></i></button>`).join('')+'</div>';
 const MID=()=>'<div class="l c4 txt14">'+[['REWIND','Recuar'],['PLAY','Tocar'],['PAUSE','Pausar'],['FASTFORWARD','Avançar']].map(c=>`<button data-b="${c[0]}">${c[1]}</button>`).join('')+'</div>';
 $('v-numeros').innerHTML='<div class="topo"><button class="red volta" aria-label="Voltar ao controle"><svg><use href="#i-e"/></svg></button><h1 id="tNum">Números</h1></div>'+NUM()+COR()+MID()+'<div class="l c4 txt14"><button data-b="GUIDE">Guia</button><button data-b="LIST">Canais</button><button data-b="INFO">Info</button><button data-b="EXIT">Sair</button></div>';
-for(const[k,h]of[['numeros','<div class="barras6 num">'+['1','2','3','4','5','6','7','8','9','0'].map(n=>`<button data-b="${n}">${n}</button>`).join('')+'<button data-b="DASH" aria-label="Traço">–</button><button data-b="ENTER" style="font-size:16px">OK</button></div>'],['cores',COR()]]){const d=document.createElement('div');d.dataset.bloco=k;d.className='pagina';d.innerHTML=h;$('pecas').append(d)}
-const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p]));
-const NOMES={midia:'Volume, tocar e avançar',volume:'Volume, números e canal',atalhos:'Atalhos de apps',cores:'Botões coloridos',numeros:'Números'};
+const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p]));$('paineis').append(PECAS.midia,PECAS.volume,PECAS.atalhos);
 
 /* botoes da TV: toque simples ou segurar para repetir */
 let seg=null;
@@ -2952,7 +3343,7 @@ $('fNome').onsubmit=async e=>{e.preventDefault();if(await manda('editar',{id:edi
 $('tira').onclick=async()=>{if(await manda('remover',{id:editando}))folha='aparelhos';le()};
 const unicos=l=>[...new Set(l.filter(Boolean))];
 function sugere(el,campo,l){$(el).replaceChildren(...l.map(n=>{const b=document.createElement('button');b.type='button';b.textContent=n;b.onclick=()=>{vibra();$(campo).value=n};return b}))}
-function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=d.comodo;$('nk').value=d.casa;$('tira').hidden=!d.id.startsWith('tv:');
+function edita(d){ir('editar');editando=d.id;$('nn').value=d.nome;$('nc').value=d.comodo;$('nk').value=d.casa;$('tira').hidden=d.id.startsWith('ar:');
   const a=est.aparelhos,usados=unicos(a.map(x=>x.comodo));sugere('sC','nc',[...usados,...['Sala','Quarto','Cozinha','Escritório'].filter(c=>!usados.some(u=>u.toLowerCase()===c.toLowerCase()))].slice(0,8));sugere('sK','nk',unicos(a.map(x=>x.casa)))}
 $('fLG').onsubmit=async e=>{e.preventDefault();const v=$('tk').value.trim();if(!v){avisa('Cole o token da LG.');$('tk').focus();return}
   $('bLG').disabled=true;$('bLG').textContent='Conectando…';const ok=await manda('lg_conectar',{token:v});$('bLG').disabled=false;$('bLG').textContent='Conectar';if(ok){$('tk').value='';folha=''}le()};
@@ -2965,9 +3356,16 @@ const escondeTudo=()=>esconde.forEach(f=>f());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)escondeTudo()});
 $('fHs').onsubmit=async e=>{e.preventDefault();const m=$('hsE').value.trim(),v=$('hsS').value;if(!m||!v){avisa('Preencha o e-mail e a senha.');$(m?'hsS':'hsE').focus();return}
   escondeTudo();$('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{email:m,senha:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsS').value='';folha=''}le()};
+/* lampada por infravermelho */
+for(const[k,h,n]of[['vermelho','#ef4a3a','Vermelho'],['verde','#2f9e58','Verde'],['azul','#2a5be0','Azul'],['branco','#ffffff','Branco'],['laranja','#f59b2c','Laranja'],['celeste','#28a5ea','Azul-claro'],['anil','#4a5ba8','Anil'],['ambar','#edc62a','Âmbar'],['ciano','#1b93c4','Ciano'],['roxo','#8059c0','Roxo'],['amarelo','#eee62a','Amarelo'],['petroleo','#1a7a96','Verde-petróleo'],['rosa','#f3729f','Rosa']]){const b=document.createElement('button'),i=document.createElement('i');b.dataset.l=k;b.className='tinta';b.setAttribute('aria-label',n);i.style.background=h;b.append(i);$('luzCores').append(b)}
+let luzFila=Promise.resolve(),luzN=0;
+$$('[data-l]').forEach(b=>b.onclick=()=>{if(luzN>4)return;vibra();luzN++;luzFila=luzFila.then(()=>manda('luz',{tecla:b.dataset.l})).then(()=>{luzN--;if(!luzN)le()})});
+$('outroCod').onclick=()=>{vibra();manda('luz_codigos').then(le)};
+$('fEm').onsubmit=async e=>{e.preventDefault();const v=$('emC').value.trim();if(!v){avisa('Digite o código do outro celular.');$('emC').focus();return}
+  $('bEm').disabled=true;$('bEm').textContent='Procurando o outro celular';const ok=await manda('ir_conectar',{codigo:v,ip:$('emI').value.trim()});$('bEm').disabled=false;$('bEm').textContent='Conectar';if(ok){$('emC').value=$('emI').value='';folha='';avisa('Conectado. Toque em uma cor para testar.')}le()};
+function pintaLuz(){const l=est.ir;$('luzErro').textContent=l.erro||'';$('luzErro').hidden=!l.erro;$('luzCod').textContent='Existem '+l.total+' tipos de controle como esse. Está usando o '+(l.codigos+1)+'. Troque e toque em uma cor para ver se ela muda.'}
 $('sairHs').onclick=()=>manda('hs_sair').then(le);
 $('sairLG').onclick=()=>manda('lg_sair').then(le);
-$('favAuto').onclick=()=>ajusta({favoritos:est.ajustes.favoritos===null?autoFav().map(a=>a.nome):null});
 $('cGrande').onclick=()=>ajusta({grande:!est.ajustes.grande});$('cVibrar').onclick=()=>ajusta({vibrar:!est.ajustes.vibrar});
 for(const[k,h,n]of[['areia','#f3f1ec','Areia'],['azul','#8ab8ff','Azul'],['verde','#7fd6a8','Verde'],['laranja','#ffb27a','Laranja'],['rosa','#ff9fc0','Rosa']]){const b=document.createElement('button');b.style.background=h;b.dataset.cor=k;b.setAttribute('aria-label','Cor '+n);b.onclick=()=>ajusta({cor:k});$('cores').append(b)}
 $('atualiza').onclick=async()=>{$('atualiza').disabled=true;await manda('atualizar');$('atualiza').disabled=false};
@@ -2977,11 +3375,13 @@ $('arq').onchange=async()=>{const f=$('arq').files[0];$('arq').value='';if(f)awa
 const FAV=[/netflix/i,/globoplay/i,/youtube$/i,/prime video/i,/disney/i,/^(hbo )?max$/i,/spotify/i];
 const apps=()=>est.tv?est.tv.apps:[];
 const autoFav=()=>FAV.map(f=>apps().find(a=>f.test(a.nome.trim()))).filter(Boolean);
-const favs=()=>est.ajustes.favoritos===null?autoFav():est.ajustes.favoritos.map(n=>apps().find(a=>a.nome===n)).filter(Boolean);
+/* sem estrela nesta TV, vao os mais comuns; as estrelas de apps de outra TV sao mantidas */
+const favs=()=>{const f=(est.ajustes.favoritos||[]).map(n=>apps().find(a=>a.nome===n)).filter(Boolean);return f.length?f:autoFav()};
+const estrelas=F=>ajusta({favoritos:[...(est.ajustes.favoritos||[]).filter(n=>!apps().some(a=>a.nome===n)),...F].slice(-60)});
 function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca==='roku';
   if(mudou('botoes',[t.marca,t.botoes,!t.entradas.length])){const tem=n=>!t.botoes||t.botoes.includes(n);
     $$('[data-b]').forEach(b=>b.hidden=!tem(b.dataset.b));
-    $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=cores],[data-bloco=numeros],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.dataset.bloco==='numeros'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
+    $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
     $('mToque').hidden=$('bNum').hidden=rk;if(rk)modo(false);
     $$('.cv').forEach(e=>e.classList.toggle('vazio',!tem('VOLUMEUP')));PECAS.midia.classList.toggle('sv',!tem('VOLUMEUP'));
     /* no Roku a mesma tecla toca e pausa; na LG sao duas */
@@ -2990,7 +3390,7 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
     $('dicaTx').textContent=rk?'No Roku, abra primeiro a tela de busca. Depois escreva aqui e envie.':'Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.'}
   $('alerta').textContent=t.alerta||'';$('alerta').hidden=!t.alerta;
   if(mudou('apps',[t.apps,t.entradas,est.ajustes.favoritos])){const F=favs().map(a=>a.nome);
-    $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>ajusta({favoritos:tem?F.filter(n=>n!==a.nome):[...F,a.nome]}),tem))}));
+    $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>estrelas(tem?F.filter(n=>n!==a.nome):[...F,a.nome]),tem))}));
     if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
     $('lEnt').replaceChildren(...(rk?[]:[bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'}))]),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
     const T=[...favs().map(a=>{const b=bt(a.nome,abre(a),'',rk?'tile rk':'tile');b.setAttribute('aria-label',a.nome);if(a.cor)b.style.background=a.cor;
@@ -3000,12 +3400,7 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
   const tv=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;$$('.vol').forEach(e=>e.textContent=tv);
   $('mudo').setAttribute('aria-pressed',!!t.mudo)}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
-  if(mudou('blocos',a.blocos)){$('pecas').append(...Object.values(PECAS));$('paineis').append(...a.blocos.map(b=>PECAS[b]).filter(Boolean));marcas.pag='';
-    const L=[...a.blocos,...Object.keys(NOMES).filter(b=>!a.blocos.includes(b))];
-    $('lBlocos').replaceChildren(...L.map(b=>{const i=a.blocos.indexOf(b),on=i>=0,c=bt(NOMES[b],()=>ajusta({blocos:on?a.blocos.filter(x=>x!==b):[...a.blocos,b]}),'','chave');c.setAttribute('aria-pressed',on);
-      const move=d=>()=>{const n=[...a.blocos];n.splice(i,1);n.splice(i+d,0,b);ajusta({blocos:n})};
-      const s=bi('u','Subir: '+NOMES[b],move(-1)),k=bi('d','Descer: '+NOMES[b],move(1));s.disabled=!on||i===0;k.disabled=!on||i===a.blocos.length-1;return linha(c,s,k)}))}
-  $('favAuto').setAttribute('aria-pressed',a.favoritos===null);$('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
+  $('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
   $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.'}
 function pintaLista(){
   if(mudou('disp',[est.aparelhos,est.ativo,est.casa])){const por=(x,y)=>(!x)-(!y)||x.localeCompare(y,'pt-BR'),casas=[...new Set(est.aparelhos.map(d=>d.casa))].sort(por);
@@ -3096,22 +3491,22 @@ const TX={
  desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
  semRoku:['Roku fora do Wi-Fi','Confira se ele está ligado na tomada e se o celular está no mesmo Wi-Fi que ele. A conexão volta sozinha.'],
  ar:['Lendo o ar-condicionado','Leva alguns segundos.'],arErro:['Não consegui falar com o ar','']};
-function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle','numeros','apps','texto','ar','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle','numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
-  const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto;
+  const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto,luz=est.tipo==='ir'&&!!est.ir;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
   $('nome').textContent=d?d.nome:'Controle LG';
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
-  $('sit').textContent=est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
+  $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
   if(d&&d.comodo)$('sit').textContent=d.comodo+' · '+$('sit').textContent;
   $('energia').hidden=!((s==='conectada'||s==='desligada')&&est.tv.energia!==false||arOk);if(!est.tv)$('alerta').hidden=true;$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
-  pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();
+  pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();if(luz)pintaLuz();
   let v=folha;
   if((!v||v==='aparelhos')&&!est.aparelhos.length)v='adicionar';
-  const ini=['aparelhos','adicionar','editar','conta','hisense'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
+  const ini=['aparelhos','adicionar','editar','conta','hisense','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
-  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
   $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
@@ -3249,12 +3644,20 @@ class Pedido(BaseHTTPRequestHandler):
             elif c == "energia":
                 aviso = g.tv().energia()
             elif c == "tentar":
-                if (g.cfg.ativo or "").startswith("ar:"):
+                if (g.cfg.ativo or "").startswith("ir:"):
+                    pass
+                elif (g.cfg.ativo or "").startswith("ar:"):
                     g.conta(g.ar()).atualizar(g.ar(), 5)
                 else:
                     g.tv().tentar()
             elif c == "ar":
                 g.conta(g.ar()).comandar(g.ar(), d.get("acao"), d.get("valor"))
+            elif c == "luz":
+                g.ir.luz(g.luz(), d.get("tecla"))
+            elif c == "luz_codigos":
+                g.outro_codigo()
+            elif c == "ir_conectar":
+                g.conectar_emissor(texto_de(d, "codigo"), str(d.get("ip") or ""))
             elif c == "lg_conectar":
                 g.conectar_lg(texto_de(d, "token"))
             elif c == "hs_conectar":
@@ -3383,6 +3786,13 @@ def main():
     ip = next((a for a in args if re.fullmatch(r"\d+(\.\d+){3}", a)), None)
     url = "http://127.0.0.1:%d/" % PORTA
     comando = instalar_no_termux() if NO_TERMUX else False
+    if "--controle" in args:
+        try:
+            os.remove(ARQ_EMISSOR)
+        except OSError:
+            pass
+    elif "--emissor" in args or os.path.exists(ARQ_EMISSOR):
+        return ser_emissor()
     if ja_aberto(url):
         print("O controle ja esta aberto em " + url)
         return abrir_pagina(url)

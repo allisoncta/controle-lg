@@ -15,14 +15,27 @@ python controle-lg.py
 
 Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atualizar o controle** nos ajustes.
 
+## Lâmpada por infravermelho
+
+O celular antigo precisa ter infravermelho. Nele, instale o Termux e o Termux:API pelo f-droid.org e rode:
+
+```
+pkg upgrade -y && pkg install -y python termux-api
+curl -fL -o controle-lg.py https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py
+python controle-lg.py --emissor
+```
+
+Digite no controle o código que aparecer. Para o celular antigo voltar a ser um controle comum, rode `controle --controle`.
+
 ## O que faz
 
 - Várias TVs, Roku e ares, separados por cômodo e por casa.
 - Tela inicial com microfone que vale para qualquer aparelho.
 - Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
 - Horário para o ar ligar ou desligar. No LG fica gravado no próprio ar, quando o modelo aceita. No Hisense quem manda é o celular, com o Termux aberto.
+- Lâmpada com controle infravermelho de 24 botões, usando um celular antigo que tenha infravermelho.
 - Painéis que passam para o lado: volume e mídia, canal, apps.
-- Ordem, atalhos e cores ajustáveis na própria tela.
+- Atalhos de apps (pela estrela) e cores ajustáveis na própria tela.
 
 ## Privacidade
 
