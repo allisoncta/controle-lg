@@ -38,7 +38,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.3"
+VERSAO = "1.4"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -410,6 +410,7 @@ class TV:
         self.entradas = []
         self.volume = None
         self.mudo = False
+        self.externo = False           # som saindo por barra de som ou receiver
         self.ativa = threading.Event()
         self.removida = False
         self._ws = None
@@ -639,6 +640,8 @@ class TV:
                 self._salvar()
 
         tenta(lambda: self.pedir("audio/getVolume", assinar=self._ouvir_volume))
+        tenta(lambda: self.pedir("com.webos.service.apiadapter/audio/getSoundOutput",
+                                 assinar=self._ouvir_saida))
         tenta(lambda: self.pedir("com.webos.service.tvpower/power/getPowerState",
                                  assinar=self._ouvir_energia))
         tenta(apps)
@@ -655,9 +658,15 @@ class TV:
 
     def _ouvir_volume(self, p):
         v = p.get("volumeStatus") or p
+        self._ouvir_saida({"soundOutput": v.get("soundOutput") or p.get("scenario")})
         if isinstance(v.get("volume"), int):
             self.volume = v["volume"]
         self.mudo = bool(v.get("muteStatus", v.get("muted", v.get("mute", False))))
+
+    def _ouvir_saida(self, p):
+        saida = p.get("soundOutput")
+        if isinstance(saida, str):
+            self.externo = saida.startswith("external") or "_ext_" in saida or "arc" in saida
 
     def _ouvir_energia(self, p):
         estado = p.get("state")
@@ -744,7 +753,7 @@ class TV:
         return "Pedi para a TV ligar"
 
     def estado(self):
-        return {"situacao": self.situacao, "motivo": self.motivo, "volume": self.volume, "mudo": self.mudo,
+        return {"situacao": self.situacao, "motivo": self.motivo, "externo": self.externo, "volume": self.volume, "mudo": self.mudo,
                 "apps": self.apps, "entradas": self.entradas}
 
 
@@ -1501,11 +1510,16 @@ class Voz:
                 (mais or menos) and n <= 10 and not tem("para|pra|em|no|ate")):
             if n > 100:
                 raise Falha("O volume vai de 0 a 100.")
+            if tv.externo:
+                raise Falha("O som sai pela barra de som, e a TV não consegue pôr um número exato "
+                            "nela. Diga: aumenta 5 o volume, ou abaixa 5 o volume.")
             tv.pedir("audio/setVolume", {"volume": n})
             return "Volume em %d" % n
         if mais or menos:
-            aperta("VOLUMEUP" if mais else "VOLUMEDOWN", min(n or 3, 20))
-            return "Aumentei o volume" if mais else "Abaixei o volume"
+            vezes = min(n or 3, 20)
+            aperta("VOLUMEUP" if mais else "VOLUMEDOWN", vezes, 0.4 if tv.externo else 0.12)
+            return "%s o volume%s" % ("Aumentei" if mais else "Abaixei",
+                                      " da barra de som em %d" % vezes if tv.externo else "")
 
         destino = self._destino_tv(t, tv)
         if destino:
@@ -1956,7 +1970,7 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id});
     if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
     $('lEnt').replaceChildren(bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'})),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
     $('atalhos').replaceChildren(...favs().map(a=>bt(a.nome,abre(a),'','atalho')))}
-  $('vol').textContent=t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;
+  $('vol').textContent=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;
   $('mudo').setAttribute('aria-pressed',!!t.mudo);$('mudo').style.color=t.mudo?'var(--verm)':''}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
   if(mudou('blocos',a.blocos)){$('pecas').append(...Object.values(PECAS));$('v-controle').append(...a.blocos.map(b=>PECAS[b]));
