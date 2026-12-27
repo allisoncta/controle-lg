@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Controle LG - controle remoto para TVs LG (webOS) e ar-condicionado LG (ThinQ).
+Controle LG - controle remoto para TVs LG (webOS), Roku e ar-condicionado LG (ThinQ).
 
 Roda no Termux (Android) ou em qualquer computador com Python 3.8 ou mais novo.
 Nao precisa instalar mais nada. A pagina do controle so abre neste aparelho.
@@ -35,10 +35,11 @@ import urllib.parse
 import urllib.request
 import uuid
 import warnings
+import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.4"
+VERSAO = "1.5"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -46,6 +47,7 @@ PASTA = os.path.expanduser(os.environ.get("CONTROLE_PASTA", "~/.controle-lg"))
 ARQ_CONFIG = os.path.join(PASTA, "config.json")
 PORTA_WSS = int(os.environ.get("CONTROLE_TV_WSS", "3001"))
 PORTA_WS = int(os.environ.get("CONTROLE_TV_WS", "3000"))
+PORTA_ROKU = int(os.environ.get("CONTROLE_ROKU", "8060"))
 NO_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
 
 BOTOES = set(
@@ -293,16 +295,44 @@ def _testar_ip(ip):
     return None
 
 
+def roku_info(ip, espera=2.0):
+    """Le nome, modelo e serie do Roku. None se o IP nao for de um Roku."""
+    try:
+        x = urllib.request.urlopen("http://%s:%d/query/device-info" % (ip, PORTA_ROKU),
+                                   timeout=espera).read(200000)
+        raiz = ElementTree.fromstring(x)
+    except (OSError, ValueError, ElementTree.ParseError):
+        return None
+    if raiz.tag != "device-info":
+        return None
+    return {f.tag: (f.text or "").strip() for f in raiz}
+
+
+def _testar_roku(ip):
+    try:
+        socket.create_connection((ip, PORTA_ROKU), 0.8).close()
+    except OSError:
+        return None
+    d = roku_info(ip)
+    if d is None:
+        return None
+    nome = d.get("user-device-name") or d.get("friendly-device-name") or d.get("model-name") or "Roku"
+    return {"ip": ip, "nome": nome if "roku" in nome.lower() else "Roku " + nome,
+            "uid": "roku-" + d.get("serial-number", ip), "marca": "roku"}
+
+
 def procurar_tvs():
     achadas = procurar_ssdp()
     ip = meu_ip()
     # So varre redes tipicas de casa; nunca a rede de dados moveis.
-    if not achadas and ip and (ip.startswith("192.168.") or ip.startswith("172.")):
-        if ipaddress.ip_address(ip).is_private:
-            base = ip.rsplit(".", 1)[0]
-            alvos = ["%s.%d" % (base, i) for i in range(1, 255)]
-            with ThreadPoolExecutor(64) as grupo:
-                achadas = [a for a in grupo.map(_testar_ip, [x for x in alvos if x != ip]) if a]
+    if ip and (ip.startswith("192.168.") or ip.startswith("172.")) \
+            and ipaddress.ip_address(ip).is_private:
+        base = ip.rsplit(".", 1)[0]
+        alvos = [x for x in ("%s.%d" % (base, i) for i in range(1, 255)) if x != ip]
+        with ThreadPoolExecutor(64) as grupo:
+            if not achadas:
+                achadas = [a for a in grupo.map(_testar_ip, alvos) if a]
+            achadas += [a for a in grupo.map(_testar_roku, alvos) if a]
     return achadas
 
 
@@ -757,6 +787,174 @@ class TV:
                 "apps": self.apps, "entradas": self.entradas}
 
 
+# ------------------------------------------------------------------- Roku
+
+class Roku:
+    """Um Roku. Responde aos mesmos pedidos que a classe TV."""
+
+    TECLAS = {
+        "UP": "Up", "DOWN": "Down", "LEFT": "Left", "RIGHT": "Right", "ENTER": "Select",
+        "BACK": "Back", "HOME": "Home", "MENU": "Info", "INFO": "Info", "PLAY": "Play",
+        "PAUSE": "Play", "REWIND": "Rev", "FASTFORWARD": "Fwd",
+    }
+    TECLAS_TV = {
+        "VOLUMEUP": "VolumeUp", "VOLUMEDOWN": "VolumeDown", "MUTE": "VolumeMute",
+        "CHANNELUP": "ChannelUp", "CHANNELDOWN": "ChannelDown",
+    }
+    AJUSTE = ("O Roku está bloqueando comandos. Nele, abra Configurações > Sistema > Configurações "
+              "avançadas do sistema > Controle por aplicativos móveis e escolha Ativado.")
+
+    def __init__(self, cfg, salvar):
+        self.cfg = cfg
+        self._salvar = salvar
+        self.situacao = "conectando"
+        self.motivo = ""
+        self.apps, self.entradas = [], []
+        self.volume, self.mudo, self.externo = None, False, False
+        self.eh_tv = False              # TV com Roku embutido (tem volume e liga/desliga)
+        self.ligada = True
+        self.limitado = False
+        self.ativa = threading.Event()
+        self.removida = False
+        self._ja = threading.Event()
+        threading.Thread(target=self._rodar, daemon=True).start()
+
+    def _http(self, metodo, caminho, espera=5):
+        req = urllib.request.Request("http://%s:%d/%s" % (self.cfg["ip"], PORTA_ROKU, caminho),
+                                     b"" if metodo == "POST" else None, method=metodo)
+        try:
+            with urllib.request.urlopen(req, timeout=espera) as r:
+                return r.read(2000000)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                self.limitado = True
+                raise Falha(self.AJUSTE)
+            raise Falha("O Roku não aceitou esse comando.")
+        except (OSError, ValueError):
+            raise Falha("O Roku não respondeu. Confira se ele está ligado e no mesmo Wi-Fi.")
+
+    def _rodar(self):
+        falhas = 0
+        while not self.removida:
+            if not self.ativa.is_set():
+                self.ativa.wait()
+                self.situacao = "conectando"
+                falhas = 0
+                continue
+            self._ja.clear()
+            d = roku_info(self.cfg["ip"])
+            if d is not None and self.cfg.get("uid", "").startswith("roku-") \
+                    and d.get("serial-number") and self.cfg["uid"] != "roku-" + d["serial-number"]:
+                d = None                # outro Roku pegou este endereco
+            if d is None:
+                falhas += 1
+                if falhas >= 2 or self.situacao != "conectada":
+                    self.situacao = "desligada"
+                if falhas % 12 == 3:
+                    self._seguir()
+            else:
+                falhas = 0
+                self.eh_tv = d.get("is-tv") == "true"
+                self.ligada = not self.eh_tv or d.get("power-mode") == "PowerOn"
+                self.limitado = d.get("ecp-setting-mode", "").lower() in ("limited", "disabled")
+                self.situacao = "conectada" if self.ligada else "desligada"
+                if not self.apps:
+                    self._ler_apps()
+            self._ja.wait(5)
+
+    def _ler_apps(self):
+        try:
+            raiz = ElementTree.fromstring(self._http("GET", "query/apps"))
+        except (Falha, ElementTree.ParseError):
+            return
+        lista = [{"id": a.get("id"), "nome": (a.text or a.get("id")).strip()}
+                 for a in raiz.iter("app") if a.get("id")]
+        self.entradas = [dict(a, ligada=False) for a in lista if a["id"].startswith("tvinput.")]
+        self.apps = [a for a in lista if not a["id"].startswith("tvinput.")]
+
+    def _seguir(self):
+        """O roteador pode ter trocado o IP do Roku."""
+        ip = meu_ip()
+        if not ip or not ip.startswith("192.168.") or not self.cfg.get("uid"):
+            return
+        base = ip.rsplit(".", 1)[0]
+        with ThreadPoolExecutor(64) as g:
+            for a in g.map(_testar_roku, ["%s.%d" % (base, i) for i in range(1, 255)]):
+                if a and a["uid"] == self.cfg["uid"] and a["ip"] != self.cfg["ip"]:
+                    self.cfg["ip"] = a["ip"]
+                    self._salvar()
+                    self._ja.set()
+
+    def ativar(self):
+        if not self.ativa.is_set():
+            self.situacao = "conectando"
+            self.ativa.set()
+
+    def desativar(self):
+        self.ativa.clear()
+        self._ja.set()
+
+    def remover(self):
+        self.removida = True
+        self.ativa.set()
+        self._ja.set()
+
+    def tentar(self):
+        self.situacao = "conectando"
+        self._ja.set()
+
+    def botao(self, nome):
+        tecla = self.TECLAS.get(nome) or (self.TECLAS_TV.get(nome) if self.eh_tv else None)
+        if not tecla:
+            raise Falha("O Roku não tem esse botão." if nome not in self.TECLAS_TV else
+                        "O volume e os canais ficam na TV em que o Roku está ligado, não nele.")
+        self._http("POST", "keypress/" + tecla)
+
+    def mover(self, *a):
+        raise Falha("O Roku não tem ponteiro. Use as setas.")
+
+    rolar = clicar = mover
+
+    def texto(self, t):
+        for c in t:
+            self._http("POST", "keypress/Lit_" + urllib.parse.quote(c, safe=""))
+
+    def apagar(self, n):
+        for _ in range(min(n, 50)):
+            self._http("POST", "keypress/Backspace")
+
+    def confirmar_texto(self):
+        self._http("POST", "keypress/Enter")
+
+    def abrir(self, ident):
+        if not re.fullmatch(r"[\w.\-]{1,80}", ident):
+            raise Falha("App desconhecido.")
+        self._http("POST", "launch/" + ident, 10)
+
+    trocar_entrada = abrir
+
+    def pedir(self, *a, **k):
+        raise Falha("O Roku não aceita esse pedido.")
+
+    def energia(self):
+        if not self.eh_tv:
+            raise Falha("Este Roku fica sempre ligado. Desligue a TV em que ele está.")
+        self._http("POST", "keypress/" + ("PowerOff" if self.ligada else "PowerOn"))
+        self._ja.set()
+        return "Desligando a TV" if self.ligada else "Pedi para a TV ligar"
+
+    def estado(self):
+        botoes = list(self.TECLAS) + (list(self.TECLAS_TV) if self.eh_tv else [])
+        return {"marca": "roku", "situacao": self.situacao, "motivo": "", "externo": False,
+                "volume": None, "mudo": False, "apps": self.apps, "entradas": self.entradas,
+                "botoes": botoes, "energia": self.eh_tv,
+                "alerta": self.AJUSTE if self.limitado and self.situacao == "conectada" else ""}
+
+
+def nova_tv(cfg, salvar):
+    return (Roku if cfg.get("marca") == "roku" else TV)(cfg, salvar)
+
+
 # ------------------------------------------------ Ar-condicionado LG (ThinQ)
 
 # Chave publica do kit oficial da LG (pacote thinqconnect, licenca Apache 2.0).
@@ -990,7 +1188,7 @@ class Gerente:
         self.cfg = Config()
         self.lg = ContaLG(self.cfg)
         self.voz = Voz(self)
-        self.tvs = {t["id"]: TV(t, self.cfg.salvar) for t in self.cfg.tvs}
+        self.tvs = {t["id"]: nova_tv(t, self.cfg.salvar) for t in self.cfg.tvs}
         self.procurando = False
         self.achadas = []
         self._visto = 0
@@ -1087,14 +1285,17 @@ class Gerente:
         if not end.is_private:
             raise Falha("Use o endereço da TV dentro da sua rede, como 192.168.0.50")
         ip = str(end)
-        achada = next((a for a in self.achadas if a["ip"] == ip), {"ip": ip})
+        achada = next((a for a in self.achadas if a["ip"] == ip), None) \
+            or _testar_roku(ip) or {"ip": ip}
         cfg = next((t for t in self.cfg.tvs if self._mesma(t, achada)), None)
         if cfg is None:
             cfg = {"id": uuid.uuid4().hex[:8], "ip": ip,
                    "nome": achada.get("nome") or "TV LG", "uid": achada.get("uid", ""),
                    "casa": self.cfg.casa}
+            if achada.get("marca"):
+                cfg["marca"] = achada["marca"]
             self.cfg.tvs.append(cfg)
-            self.tvs[cfg["id"]] = TV(cfg, self.cfg.salvar)
+            self.tvs[cfg["id"]] = nova_tv(cfg, self.cfg.salvar)
         self.selecionar("tv:" + cfg["id"])
 
     def editar(self, ident, nome, comodo, casa):
@@ -1149,7 +1350,7 @@ class Gerente:
                     "casa": d.get("casa", "")}
         return {
             "versao": VERSAO, "ativo": ativo, "tipo": tipo,
-            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], info="TV · " + t["ip"])
+            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
                          + [dict(lugar(a), id="ar:" + a["id"], info="Ar-condicionado")
                             for a in self.cfg.ares],
@@ -1293,7 +1494,7 @@ class Voz:
             return self._desligar_tudo(), antes
         fala_ar = tem(r"ar|ar condicionado|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
                       r"esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
-        fala_tv = tem(r"tv|teve|televisao|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
+        fala_tv = tem(r"tv|teve|televisao|roku|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
         if fala_ar and not (fala_tv and not tem("ar")):
             tipo = "ar"
         elif fala_tv or self._destino_tv(t, so_testar=True):
@@ -1302,7 +1503,7 @@ class Voz:
             tipo = antes.partition(":")[0]
         else:
             tipo = ativo or "tv"
-        citou = tem("tv|teve|televisao|ar") or set(t.split()) & COMODOS
+        citou = tem("tv|teve|televisao|roku|ar") or set(t.split()) & COMODOS
         if antes and antes.startswith(tipo) and not citou:
             ident = antes
         else:
@@ -1506,6 +1707,8 @@ class Voz:
             if mais or tem("proximo|passa|passar|muda|mudar|troca|trocar|outro"):
                 aperta("CHANNELUP")
                 return "Próximo canal"
+        if isinstance(tv, Roku) and not tv.eh_tv and (mais or menos or tem("volume|canal|canais")):
+            tv.botao("VOLUMEUP")           # explica que o volume e da TV
         if tem("volume") and n is not None and not (
                 (mais or menos) and n <= 10 and not tem("para|pra|em|no|ate")):
             if n > 100:
@@ -1642,7 +1845,7 @@ button:active,button.ap{background:var(--tecla2);transform:scale(.96)}
 button:disabled{opacity:.45;cursor:default}
 button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #8ab8ff;outline-offset:2px}
 svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block;flex:none}
-[hidden]{display:none!important}
+[hidden],.vazio{display:none!important}
 header{display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 16px 6px}
 #troca{flex:1;min-width:0;background:none;text-align:left;padding:4px 8px 4px 0;border-radius:10px;min-height:52px}
 #troca b{font-size:17px;font-weight:600;display:flex;align-items:center;gap:4px}
@@ -1711,6 +1914,7 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 #fala{width:112px;height:112px;border-radius:50%;padding:0;display:grid;place-items:center;margin:8px auto 0;background:var(--cor);color:#17191c}#fala svg{width:44px;height:44px}
 #fala.ouve{background:var(--verm);animation:pulsa 1.2s ease-in-out infinite}@keyframes pulsa{50%{box-shadow:0 0 0 14px rgba(255,97,87,.22)}}
 #fSit{text-align:center;color:var(--txt2)}#fTxt{text-align:center;font-size:20px;min-height:54px;overflow-wrap:anywhere}
+#alerta{background:#3d2a1a;color:#ffd9b0;border-radius:14px;padding:12px 14px;font-size:15px;margin:0 0 10px}
 .bolas{display:flex;gap:10px}
 .bolas button{width:52px;height:52px;min-height:0;border-radius:50%;padding:0;border:4px solid var(--fundo)}
 .bolas button[aria-pressed=true]{box-shadow:0 0 0 3px var(--txt)}
@@ -1759,6 +1963,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 </header>
 
 <main>
+<p id="alerta" role="alert" hidden></p>
 <section id="v-espera" class="meio" hidden>
 <h1 id="cT"></h1><p id="cP" class="dica"></p>
 <button id="cTentar" class="pri">Tentar de novo</button>
@@ -1781,7 +1986,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div data-bloco="acoes" class="l c4">
 <button class="r" data-b="BACK"><svg><use href="#i-volta"/></svg>Voltar</button>
 <button class="r" data-b="HOME"><svg><use href="#i-casa"/></svg>Início</button>
-<button class="r" data-aba="apps"><svg><use href="#i-ent"/></svg>Entradas</button>
+<button class="r" id="bEntradas" data-aba="apps"><svg><use href="#i-ent"/></svg>Entradas</button>
 <button class="r" data-b="MENU"><svg><use href="#i-aj"/></svg>Menu</button>
 </div>
 <div data-bloco="volume" class="l c3">
@@ -1794,11 +1999,11 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <section id="v-numeros" class="meio" hidden></section>
 <section id="v-apps" hidden>
-<h2 style="margin-top:4px">Entradas</h2><div id="lEnt" class="lista"></div>
+<h2 id="hEnt" style="margin-top:4px">Entradas</h2><div id="lEnt" class="lista"></div>
 <h2>Aplicativos</h2><p class="dica">A estrela põe o app nos atalhos da tela principal.</p><div id="lApp" class="lista"></div>
 </section>
 <section id="v-texto" class="meio" hidden>
-<p class="dica">Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.</p>
+<p class="dica" id="dicaTx">Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.</p>
 <form id="fT" class="lista"><label for="tx" class="dica">Texto para a TV</label><input type="text" id="tx" autocomplete="off" enterkeyhint="send"><button class="pri">Enviar para a TV</button></form>
 <div class="l c2"><button id="apaga">Apagar uma letra</button><button id="conf">Confirmar busca</button></div>
 </section>
@@ -1815,7 +2020,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div class="topo"><button class="red" data-ir="" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Aparelhos</h1></div>
 <div id="lCasas" class="at" role="group" aria-label="Casa"></div>
 <div id="lDisp" class="lista"></div>
-<button data-ir="adicionar" class="pri">Adicionar TV</button>
+<button data-ir="adicionar" class="pri">Adicionar TV ou Roku</button>
 <button data-ir="conta" id="bConta">Adicionar ar-condicionado LG</button>
 </section>
 
@@ -1829,7 +2034,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 </section>
 
 <section id="v-adicionar" hidden>
-<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Adicionar TV</h1></div>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Adicionar TV ou Roku</h1></div>
 <p id="pBusca" class="dica" role="status"></p>
 <button id="bAut" class="pri" hidden></button>
 <div id="lAch" class="lista"></div>
@@ -1871,7 +2076,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <nav id="nav" aria-label="Telas do controle" hidden>
 <button data-aba="controle"><svg><use href="#i-ctl"/></svg>Controle</button>
-<button data-aba="numeros"><svg><use href="#i-num"/></svg>Números</button>
+<button data-aba="numeros"><svg><use href="#i-num"/></svg><span id="nomeNum">Números</span></button>
 <button data-aba="apps"><svg><use href="#i-app"/></svg>Apps</button>
 <button data-aba="texto"><svg><use href="#i-tec"/></svg>Teclado</button>
 </nav>
@@ -1964,11 +2169,18 @@ const FAV=[/netflix/i,/globoplay/i,/youtube$/i,/prime video/i,/disney/i,/^(hbo )
 const apps=()=>est.tv?est.tv.apps:[];
 const autoFav=()=>FAV.map(f=>apps().find(a=>f.test(a.nome.trim()))).filter(Boolean);
 const favs=()=>est.ajustes.favoritos===null?autoFav():est.ajustes.favoritos.map(n=>apps().find(a=>a.nome===n)).filter(Boolean);
-function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id});
+function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca==='roku';
+  if(mudou('botoes',[t.marca,t.botoes])){const tem=n=>!t.botoes||t.botoes.includes(n);
+    $$('[data-b]').forEach(b=>b.hidden=!tem(b.dataset.b));
+    $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=cores],[data-bloco=numeros],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
+    document.querySelector('.modo').hidden=rk;if(rk)modo(false);$('nomeNum').textContent=rk?'Mídia':'Números';
+    $('bEntradas').lastChild.textContent=rk&&!t.entradas.length?'Apps':'Entradas';$('hEnt').hidden=$('lEnt').hidden=rk&&!t.entradas.length;
+    $('dicaTx').textContent=rk?'No Roku, abra primeiro a tela de busca. Depois escreva aqui e envie.':'Na TV, selecione primeiro o campo de busca. Depois escreva aqui e envie.'}
+  $('alerta').textContent=t.alerta||'';$('alerta').hidden=!t.alerta;
   if(mudou('apps',[t.apps,t.entradas,est.ajustes.favoritos])){const F=favs().map(a=>a.nome);
     $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>ajusta({favoritos:tem?F.filter(n=>n!==a.nome):[...F,a.nome]}),tem))}));
     if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
-    $('lEnt').replaceChildren(bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'})),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
+    $('lEnt').replaceChildren(...(rk?[]:[bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'}))]),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
     $('atalhos').replaceChildren(...favs().map(a=>bt(a.nome,abre(a),'','atalho')))}
   $('vol').textContent=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;
   $('mudo').setAttribute('aria-pressed',!!t.mudo);$('mudo').style.color=t.mudo?'var(--verm)':''}
@@ -1990,7 +2202,7 @@ function pintaLista(){
         nos.push(linha(b,bi('lapis','Editar: '+d.nome,()=>edita(d))))}}
     $('lDisp').replaceChildren(...nos)}
   $('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
-  if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},a.ip)));
+  if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},(a.marca==='roku'?'Roku · ':'TV LG · ')+a.ip)));
   const falta=est.tv&&est.tv.situacao==='negado';$('bAut').hidden=!falta;if(falta)$('bAut').textContent='Autorizar '+est.aparelhos.find(x=>x.id===est.ativo).nome;
   $('busca').disabled=est.procurando;
   $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 20 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN.';
@@ -2044,6 +2256,7 @@ const TX={
  autorizar:['Autorize na TV','Apareceu um pedido de conexão na tela da TV. Aceite usando o controle dela. Isso só acontece na primeira vez.'],
  negado:['A TV recusou a conexão','Toque em “Tentar de novo” e aceite o pedido que aparecer na tela da TV.'],
  desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
+ semRoku:['Roku fora do Wi-Fi','Confira se ele está ligado na tomada e se o celular está no mesmo Wi-Fi que ele. A conexão volta sozinha.'],
  ar:['Lendo o ar-condicionado','Falando com a LG.'],arErro:['Não consegui falar com o ar','']};
 function mostra(v){['espera','controle','numeros','apps','texto','ar','aparelhos','editar','adicionar','conta','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
@@ -2053,11 +2266,11 @@ function pinta(){if(!est||parado)return;
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
   $('sit').textContent=est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
   if(d&&d.comodo)$('sit').textContent=d.comodo+' · '+$('sit').textContent;
-  $('energia').hidden=!(s==='conectada'||s==='desligada'||arOk);$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
+  $('energia').hidden=!((s==='conectada'||s==='desligada')&&est.tv.energia!==false||arOk);if(!est.tv)$('alerta').hidden=true;$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
   pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk)pintaAr();
   let v=folha;
   if(!v&&!est.ativo)v='adicionar';
-  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=TX[k]||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;
   $$('nav button').forEach(b=>b.dataset.aba===v?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}

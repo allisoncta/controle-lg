@@ -1,6 +1,6 @@
 # Controle LG
 
-Controle remoto pelo celular para TVs LG (webOS) e ar-condicionado LG (ThinQ). Roda no Termux, no Android, em um arquivo só.
+Controle remoto pelo celular para TVs LG (webOS), Roku e ar-condicionado LG (ThinQ). Roda no Termux, no Android, em um arquivo só.
 
 ## Instalar
 
@@ -17,7 +17,7 @@ Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atual
 
 ## O que faz
 
-- Várias TVs e ares, separados por cômodo e por casa.
+- Várias TVs, Roku e ares, separados por cômodo e por casa.
 - Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
 - Botões, ordem, atalhos e cores ajustáveis na própria tela.
 

@@ -12,6 +12,7 @@ import re
 import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
@@ -98,7 +99,41 @@ def limpo(t):
     return re.sub(r"[^\x20-\x7e\u00a0-\u024f]", "", t)[:70]
 
 
+def detalhar(ip):
+    """Olha um aparelho so: todas as portas e o que ele diz sobre si."""
+    if not ipaddress.ip_address(ip).is_private:
+        sys.exit("Use o IP de um aparelho da sua casa, como 192.168.1.5")
+    print("\nCelular em %s. Olhando %s, leva ate 5 minutos...\n" % (meu_ip(), ip))
+    with ThreadPoolExecutor(200) as g:
+        portas = [r[1] for r in g.map(aberta, [(ip, p) for p in range(1, 65536)]) if r]
+    print("Portas abertas: " + (", ".join(map(str, portas)) or "nenhuma"))
+    info = anuncios().get(ip)
+    for t in sorted(info["textos"]) if info else []:
+        print("Sistema: " + limpo(t))
+    for u in sorted(info["onde"]) if info else []:
+        print("Descricao: " + limpo(u))
+        for d in descrever(ip, u):
+            print("    " + limpo(d))
+    for p in portas[:25]:
+        try:
+            with urllib.request.urlopen("http://%s:%d/" % (ip, p), timeout=3) as r:
+                x = r.read(20000).decode("utf-8", "replace")
+                m = re.search(r"<title>([^<]{1,80})", x, re.I)
+                print("Porta %d: pagina '%s' %s" % (p, limpo(m.group(1)) if m else "sem titulo",
+                                                   limpo(r.headers.get("Server") or "")))
+        except urllib.error.HTTPError as e:
+            print("Porta %d: responde (codigo %d) %s" % (p, e.code, limpo(e.headers.get("Server") or "")))
+        except Exception:
+            pass
+    print("\nTire um print desta tela.\n")
+
+
 def main():
+    if len(sys.argv) > 1:
+        try:
+            return detalhar(sys.argv[1])
+        except ValueError:
+            sys.exit("Escreva o IP assim: python procurar-aparelhos.py 192.168.1.5")
     try:
         eu = meu_ip()
     except OSError:
