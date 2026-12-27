@@ -39,7 +39,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.5"
+VERSAO = "1.6"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -988,6 +988,8 @@ class ContaLG:
         self._perfis = {}
         self._estados = {}
         self._lidos = {}
+        self._quando = {}       # hora real da ultima leitura de cada ar
+        self._marcas = {}       # horarios marcados por aqui: (ar, acao) -> fim
         self.erro = None
         self._trava = threading.Lock()
 
@@ -1070,6 +1072,7 @@ class ContaLG:
             try:
                 self._perfil(ident)
                 self._estados[ident] = self._http("GET", "devices/%s/state" % ident) or {}
+                self._quando[ident] = time.time()
                 self.erro = None
             except Falha as e:
                 self.erro = str(e)
@@ -1133,7 +1136,140 @@ class ContaLG:
             "vertical": chave(dir_p, direcao, "rotateUpDown"),
             "lados": chave(dir_p, direcao, "rotateLeftRight"),
             "economia": chave(p.get("powerSave") or {}, e.get("powerSave") or {}, "powerSaveEnabled"),
+            "horarios": {a: self._horario(ident, a) for a in ("ligar", "desligar")
+                         if self._campos_hora(ident, a)},
         }
+
+    # horarios -----------------------------------------------------------
+    def _campos_hora(self, ident, acao):
+        """Onde este ar guarda o horario: [(tipo, bloco, final do campo)]."""
+        p = self._perfis.get(ident) or {}
+        fim = "Start" if acao == "ligar" else "Stop"
+        opcoes = [("relativo", "timer", fim), ("relogio", "timer", fim)]
+        if acao == "desligar":
+            opcoes.append(("relativo", "sleepTimer", fim))
+        return [o for o in opcoes
+                if self._escrita((p.get(o[1]) or {}).get(self._campo(o[0], "Hour", fim)))]
+
+    @staticmethod
+    def _campo(tipo, parte, fim):
+        prefixo = "relative" if tipo == "relativo" else "absolute"
+        return prefixo + fim + "Timer" if parte == "Timer" else prefixo + parte + "To" + fim
+
+    def _horario(self, ident, acao):
+        """O que esta marcado agora: {"fim": epoch}, {"relogio": minutos do dia} ou None."""
+        e = self._estados.get(ident) or {}
+        for tipo, bloco, fim in self._campos_hora(ident, acao):
+            b = e.get(bloco) or {}
+            h, m = (b.get(self._campo(tipo, x, fim)) for x in ("Hour", "Minute"))
+            sinal = b.get(self._campo(tipo, "Timer", fim))
+            h = h if isinstance(h, int) else -1
+            m = m if isinstance(m, int) else 0
+            if sinal == "UNSET" or h < 0 or m < 0 or (sinal != "SET" and h == m == 0):
+                continue
+            if tipo == "relogio":
+                return {"relogio": h * 60 + m}
+            resta = h * 60 + m
+            lido = self._quando.get(ident, time.time()) + resta * 60
+            marca, pedido = self._marcas.get((ident, acao), (0, 0))
+            # Alguns ares repetem as horas pedidas em vez de contar o que falta.
+            if marca > time.time() and (abs(lido - marca) <= 180 or resta == pedido):
+                lido = marca
+            return {"fim": int(lido)}
+        return None
+
+    def marcar(self, ident, acao, em=None, relogio=None, agora=None):
+        """Grava no ar um horario para ligar ou desligar.
+
+        em: daqui a quantos minutos. relogio: minutos do dia (3h30 = 210).
+        agora: minutos do dia no celular, para converter um no outro.
+        """
+        if not self.estado(ident)["pronto"]:
+            raise Falha(self.erro or "Ainda estou lendo o ar. Tente de novo em instantes.")
+        campos = self._campos_hora(ident, acao)
+        if not campos:
+            raise Falha("Este ar não aceita horário por aqui. Use o app ThinQ.")
+        for v, teto in ((em, 24 * 60), (relogio, 24 * 60 - 1), (agora, 24 * 60 - 1)):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= teto):
+                raise Falha("Esse horário não vale. Escolha até 24 horas.")
+        if em is None and relogio is None:
+            raise Falha("Diga o horário, como: 23:30.")
+        if agora is None:
+            t = time.localtime()
+            agora = t.tm_hour * 60 + t.tm_min
+        quer = "relogio" if em is None else "relativo"
+        if em is None:
+            em = (relogio - agora) % (24 * 60)
+        else:
+            relogio = (agora + em) % (24 * 60)
+        if em < 1:
+            raise Falha("Esse horário é agora. Escolha um mais tarde.")
+        tipo, bloco, fim = next((c for c in campos if c[0] == quer), campos[0])
+        h, m = divmod(em if tipo == "relativo" else relogio, 60)
+        corpo = {self._campo(tipo, "Hour", fim): h}
+        # Sem os minutos, alguns ares respondem que sim e ignoram o pedido.
+        if self._escrita((self._perfis[ident].get(bloco) or {}).get(self._campo(tipo, "Minute", fim))):
+            corpo[self._campo(tipo, "Minute", fim)] = m
+        elif m:
+            raise Falha("Este ar só aceita horas cheias. Tente: daqui a %d h." % (h + 1))
+        inicio = time.time() // 60 * 60         # minuto cheio, como o relogio mostra
+        self._marcas.pop((ident, acao), None)
+        self._http("POST", "devices/%s/control" % ident, {bloco: corpo})
+        # A LG pode dizer que sim e o ar ignorar: so confirma depois de ler de volta.
+        ficou = None
+        for _ in range(4):
+            time.sleep(2)
+            self.atualizar(ident, 0)
+            if self.erro:
+                continue
+            ficou = self._horario(ident, acao)
+            if ficou and self._perto(ficou, inicio + em * 60, relogio):
+                self._marcas[ident, acao] = (inicio + em * 60, em)
+                return relogio
+        if self.erro:
+            raise Falha("Pedi o horário, mas não consegui confirmar. " + self.erro)
+        if ficou:
+            raise Falha("O ar marcou um horário diferente do pedido. Confira na tela do ar.")
+        raise Falha("O ar não aceitou esse horário." + (
+            " Tente em horas cheias, como: daqui a %d h." % (h + 1) if m and tipo == "relativo" else ""))
+
+    @staticmethod
+    def _perto(ficou, fim, relogio):
+        if "fim" in ficou:
+            return abs(ficou["fim"] - fim) <= 180
+        return ficou["relogio"] == relogio
+
+    def desmarcar(self, ident, acao):
+        campos = self._campos_hora(ident, acao)
+        if not campos:
+            raise Falha("Este ar não aceita horário por aqui. Use o app ThinQ.")
+        self._marcas.pop((ident, acao), None)
+        for tipo, bloco, fim in campos:
+            p = self._perfis[ident].get(bloco) or {}
+            pode = self._escrita(p.get(self._campo(tipo, "Timer", fim)))
+            if pode is True or (isinstance(pode, list) and "UNSET" in pode):
+                corpo = {self._campo(tipo, "Timer", fim): "UNSET"}
+            else:
+                zero = 0 if tipo == "relativo" else -1
+                corpo = {self._campo(tipo, x, fim): zero for x in ("Hour", "Minute")
+                         if self._escrita(p.get(self._campo(tipo, x, fim)))}
+            if len(campos) > 1 and not self._marcado_em(ident, tipo, bloco, fim):
+                continue
+            self._http("POST", "devices/%s/control" % ident, {bloco: corpo})
+        for _ in range(4):
+            time.sleep(1.5)
+            self.atualizar(ident, 0)
+            if not self.erro and not self._horario(ident, acao):
+                return
+        raise Falha("Não consegui confirmar o cancelamento. Confira no app ThinQ.")
+
+    def _marcado_em(self, ident, tipo, bloco, fim):
+        b = (self._estados.get(ident) or {}).get(bloco) or {}
+        sinal = b.get(self._campo(tipo, "Timer", fim))
+        if sinal:
+            return sinal == "SET"
+        h, m = (b.get(self._campo(tipo, x, fim)) or 0 for x in ("Hour", "Minute"))
+        return h >= 0 and h + m > 0
 
     # comandos -----------------------------------------------------------
     def comandar(self, ident, acao, valor):
@@ -1376,11 +1512,54 @@ COMODOS = set("sala quarto cozinha escritorio varanda banheiro suite copa garage
 VERBO = (r"(?:liga|ligar|ligue|desliga|desligar|desligue|abre|abrir|abra|coloca|colocar|coloque|poe|"
          r"por|bota|botar|muda|mudar|mude|aumenta|aumentar|aumente|diminui|diminuir|diminua|sobe|"
          r"abaixa|abaixar|abaixe|baixa|baixar|pausa|pausar|pause|volta|voltar|vai|tira|silencia|deixa|"
+         r"cancela|cancelar|cancele|desmarca|programa|programar|agenda|agendar|"
          r"escreve|digita|esfria|esquenta|oscila|para|troca|trocar|aperta|entra|sai|fecha)")
 APELIDOS = {"disney plus": "disney", "disney mais": "disney", "prime": "prime video",
             "amazon": "prime video", "hbo": "max", "hbo max": "max", "globo play": "globoplay",
             "you tube": "youtube", "net flix": "netflix"}
 EXEMPLO = "Tente algo como: liga o ar do quarto."
+HORARIO = "horarios?|temporizador|timer|programacao|agendamento"
+
+
+def achar_hora(t, agora):
+    """Le o horario de uma frase ja simplificada ("meia" chega aqui como 6).
+
+    Devolve ("em", minutos), ("por", minutos), ("as", minutos do dia),
+    ("ate", minutos do dia) ou None.
+    """
+    t = t.replace("6 noite", "0 h").replace("meio dia", "12 h da tarde")
+    t = re.sub(r"(?<!\d )\b6 hora\b", "30 minutos", t)
+    t = re.sub(r"\b(\d+)(?:hs?|horas?)(\d*)\b", r"\1 h \2", t)
+    t = re.sub(r"\b(\d+)min\b", r"\1 minutos", t)
+    t = " ".join(re.sub(r"\b(?:horas?|hs)\b", "h", t).split())
+    m = re.search(r"\b(em|daqui a|daqui|dentro de|depois de|por) "
+                  r"(?:(\d+) h(?: (?:e )?(\d+))?|(\d+) minutos?)\b", t)
+    if m:
+        total = int(m[4]) if m[4] else int(m[2]) * 60 + (30 if m[3] == "6" else int(m[3] or 0))
+        return "por" if m[1] == "por" else "em", total
+    m = re.search(r"\b(ate )?(?:as|(?:a|ao)(?= \d+ h)) (\d{1,2})(?: h)?( da tarde)?"
+                  r"(?: (?:e )?(\d{1,2})(?: minutos?)?)?(?: (?:da|de) (manha|madrugada|tarde|noite))?\b", t)
+    if not m:
+        return None
+    h, mi, parte = int(m[2]), 30 if m[4] == "6" else int(m[4] or 0), m[5] or ("tarde" if m[3] else "")
+    if h > 24 or mi > 59:
+        raise Falha("Não entendi o horário. Diga algo como: às 23 e 30.")
+    h %= 24
+    if parte in ("tarde", "noite"):
+        if h == 12 and parte == "noite":
+            h = 0
+        elif 0 < h < 12:
+            h += 12
+    elif parte:
+        h %= 12
+    elif 0 < h <= 12:
+        # "as 7" sem dizer o periodo: vale o proximo que chegar
+        h = min((h % 12, h % 12 + 12), key=lambda x: (x * 60 + mi - agora - 1) % (24 * 60))
+    return "ate" if m[1] else "as", h * 60 + mi
+
+
+def relogio(minutos):
+    return "%02d:%02d" % divmod(minutos % (24 * 60), 60)
 
 
 def simples(t):
@@ -1407,14 +1586,20 @@ class Voz:
     def __init__(self, gerente):
         self.g = gerente
         self.trava = threading.Lock()
+        self.agora = 0          # minutos do dia, na hora do celular
+        self.agendou = None
 
-    def fazer(self, original):
+    def fazer(self, original, agora=None):
+        if isinstance(agora, bool) or not isinstance(agora, int) or not 0 <= agora < 24 * 60:
+            h = time.localtime()
+            agora = h.tm_hour * 60 + h.tm_min
         t = simples(original)
         t = re.sub(r"^(?:(?:ei|oi|ok|por favor|voce|pode|poderia|quero|queria|que|eu|claude|controle) )+", "", t)
         if not t:
             raise Falha("Não ouvi nada. " + EXEMPLO)
         if not self.trava.acquire(blocking=False):
             raise Falha("Ainda estou fazendo o pedido anterior.")
+        self.agora, self.agendou = agora, None
         try:
             m = re.match(r"(?:escreve|escrever|escreva|digita|digitar|digite) ", t)
             if m:
@@ -1423,8 +1608,11 @@ class Voz:
                 tv.texto(texto)
                 return "Escrevi: " + texto
             # "desliga a tv e o ar" -> "desliga a tv e desliga o ar"
-            t = re.sub(r"\b(liga|ligar|desliga|desligar)\b((?: (?!e )\w+)+) e (?=(?:[oa] )?(?:ar|tv|televisao)\b)",
-                       r"\1\2 e \1 ", t)
+            dois = re.sub(r"\b(liga|ligar|desliga|desligar)\b((?: (?!e )\w+)+) e (?=(?:[oa] )?(?:ar|tv|televisao)\b)",
+                          r"\1\2 e \1 ", t)
+            if dois != t and achar_hora(t, agora):
+                raise Falha("Horário só dá para marcar em um ar por vez. Diga: desliga o ar às 23 horas.")
+            t = dois
             partes = re.split(r" (?:e|depois|e depois|e tambem) (?=%s\b)" % VERBO, t)
             feitos, antes = [], None
             for parte in partes:
@@ -1491,9 +1679,11 @@ class Voz:
         tem = lambda r: re.search(r"\b(?:%s)\b" % r, t)
         ativo = (self.g.cfg.ativo or "").partition(":")[0]
         if tem("desliga|desligar|desligue|apaga|apagar") and tem("tudo|todos|todas"):
+            if achar_hora(t, self.agora):
+                raise Falha("Horário só dá para marcar em um ar por vez. Diga: desliga o ar às 23 horas.")
             return self._desligar_tudo(), antes
         fala_ar = tem(r"ar|ar condicionado|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
-                      r"esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
+                      + HORARIO + r"|esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
         fala_tv = tem(r"tv|teve|televisao|roku|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
         if fala_ar and not (fala_tv and not tem("ar")):
             tipo = "ar"
@@ -1546,6 +1736,9 @@ class Voz:
                 lg.comandar(i, acao, valor)
 
         graus = lambda v: ("%g" % v).replace(".", ",") + "°"
+        feito = self._horario_do_ar(i, nome, e, t, tem, manda)
+        if feito:
+            return feito
         desligar = tem("desliga|desligar|desligue|apaga|apagar|tira|para|parar")
         if tem("qual|quantos|quanto") and tem("temperatura|graus"):
             fala = [] if e["ambiente"] is None else ["Ambiente em " + graus(e["ambiente"])]
@@ -1614,6 +1807,8 @@ class Voz:
             passo = int(n.group(1)) if n else 1
             alvo = e["alvo"] + (passo if sobe else -passo)
         if alvo is not None:
+            if not e["ligado"] and self.agendou == i:
+                raise Falha("A temperatura não dá para marcar junto. Ele liga com o último ajuste")
             if not e["ligado"]:
                 raise Falha("O ar está desligado. Diga: liga o ar e coloca em %d graus." % alvo)
             manda("alvo", alvo)
@@ -1621,6 +1816,48 @@ class Voz:
         if not feito:
             raise Falha("Não entendi o que fazer com o ar. " + EXEMPLO)
         return ". ".join(feito)
+
+    def _horario_do_ar(self, i, nome, e, t, tem, manda):
+        """Trata "desliga as 23h", "liga daqui a 2 horas" e "cancela o horario"."""
+        marcados = e.get("horarios") or {}
+        desliga = tem("desliga|desligar|desligue|desligado|desligamento|apaga|apagar")
+        liga = tem("liga|ligar|ligue|ligado|acende")
+        if tem("cancela|cancelar|cancele|desmarca|desmarcar|tira|tirar|remove|remover") or (
+                tem(HORARIO) and tem("apaga|apagar")):
+            if not (tem(HORARIO) or liga or desliga):
+                return None
+            acoes = ["desligar"] if desliga and not tem("apaga|apagar") else ["ligar"] if liga \
+                else [a for a, v in marcados.items() if v]
+            acoes = [a for a in acoes if marcados.get(a)]
+            if not acoes:
+                raise Falha("Não tem horário marcado nesse ar.")
+            for a in acoes:
+                self.g.lg.desmarcar(i, a)
+            return "Horário cancelado"
+        hora = achar_hora(t, self.agora)
+        if not hora:
+            if tem(HORARIO + "|programa|programar|agenda|agendar"):
+                raise Falha("Diga se é para ligar ou desligar, e a hora. "
+                            "Exemplo: desliga o ar às 23 horas.")
+            return None
+        if not (liga or desliga):
+            return None
+        tipo, valor = hora
+        acao = "desligar" if desliga else "ligar"
+        inicio = ""
+        if tipo in ("por", "ate"):
+            # "liga o ar por 2 horas": liga agora e marca para desligar
+            acao = "desligar"
+            if liga and not desliga and not e["ligado"]:
+                manda("ligado", True)
+                inicio = nome + " ligado. "
+        try:
+            fim = self.g.lg.marcar(i, acao, **{"em" if tipo in ("em", "por") else "relogio": valor},
+                                   agora=self.agora)
+        except Falha as x:
+            raise Falha(inicio + str(x))
+        self.agendou = i if acao == "ligar" else None
+        return "%s%s %s às %s" % (inicio, nome, "liga" if acao == "ligar" else "desliga", relogio(fim))
 
     # TV -----------------------------------------------------------------
     def _destino_tv(self, t, tv=None, so_testar=False):
@@ -1646,6 +1883,8 @@ class Voz:
 
     def _tv(self, ident, t, tem, seguido):
         nome = self.g._dados(ident)["nome"]
+        if tem("desliga|desligar|desligue|liga|ligar|ligue") and achar_hora(t, self.agora):
+            raise Falha("Horário eu só marco no ar LG. Na TV, use os temporizadores das configurações dela.")
         if tem("desliga|desligar|desligue") and not tem("mudo|som"):
             tv = self._tv_pronta(ident, ligada=False)
             if tv.situacao != "conectada":
@@ -1900,7 +2139,7 @@ h1{font-size:24px;line-height:1.2;margin:0;font-weight:650}
 h2{font-size:16px;font-weight:600;margin:14px 0 0}
 .topo{display:flex;align-items:center;gap:6px;margin-left:-12px}
 .topo button{background:none}
-input[type=text],input[type=password]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
+input[type=text],input[type=password],input[type=time]{width:100%;min-height:54px;border-radius:14px;border:1px solid var(--linha);background:var(--poco);padding:0 14px;font-size:17px;user-select:text;-webkit-user-select:text}
 p{margin:0}.dica{color:var(--txt2);font-size:15px}
 a{color:#a9caff}
 ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
@@ -1923,6 +2162,9 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .graus button svg{width:32px;height:32px}
 .graus div{text-align:center}
 #alvo{font-size:84px;line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+input[type=time]{color:var(--txt);font-family:inherit;color-scheme:dark}
+#fHora input{flex:1;min-width:0}#fHora button{flex:none;padding:0 22px}
+#hMarcas:empty{display:none}
 .fraco #alvo{color:var(--txt2)}
 nav{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--tecla);padding:4px 8px calc(4px + env(safe-area-inset-bottom))}
 nav button{background:none;min-height:54px;font-size:13px;color:var(--txt2);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:0}
@@ -2014,6 +2256,13 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <h2 id="hModo">Modo</h2><div id="arModos" class="chips"></div>
 <h2 id="hVento">Vento</h2><div id="arVentos" class="chips"></div>
 <div id="arChaves" class="lista" style="margin-top:6px"></div>
+<div id="arHora" class="lista" style="gap:10px"><h2>Horário</h2>
+<div id="hMarcas" class="lista"></div>
+<div id="hAcao" class="chips" style="grid-template-columns:1fr 1fr"><button data-h="desligar">Desligar</button><button data-h="ligar">Ligar</button></div>
+<p id="hTit" class="dica"></p>
+<div id="hEm" class="chips"></div>
+<form id="fHora" class="linha"><input type="time" id="hh"><button id="hBt">Marcar</button></form>
+<p class="dica">O horário fica gravado no ar e funciona mesmo com o celular desligado.</p></div>
 </section>
 
 <section id="v-aparelhos" hidden>
@@ -2060,7 +2309,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button id="fala" aria-label="Tocar para falar"><svg><use href="#i-mic"/></svg></button>
 <p id="fSit" role="status"></p><p id="fTxt"></p>
 <form id="fV" class="lista"><label for="cv" class="dica">Ou escreva o pedido</label><input type="text" id="cv" autocomplete="off" enterkeyhint="send" placeholder="Liga o ar do quarto"><button class="pri">Fazer</button></form>
-<p class="dica">Exemplos: “liga o ar do quarto e coloca em 22 graus”, “abre a Netflix na sala”, “volume em 10”, “canal 4”, “desliga tudo”.</p>
+<p class="dica">Exemplos: “liga o ar do quarto e coloca em 22 graus”, “abre a Netflix na sala”, “volume em 10”, “canal 4”, “desliga o ar às 3 da manhã”, “desliga tudo”.</p>
 </section>
 
 <section id="v-ajustes" hidden>
@@ -2213,7 +2462,7 @@ const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,
 const fs=t=>{$('fSit').textContent=t};
 const semMic='Este navegador não escuta voz. Toque no campo abaixo e use o microfone do teclado, ou abra o controle no Chrome.';
 async function pede(t){fs('Fazendo…');$('fTxt').textContent='“'+t+'”';
-  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify({texto:t})});const j=await r.json();
+  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify({texto:t,agora:minutos()})});const j=await r.json();
     fs(r.ok?'Feito':'Não deu');$('fTxt').textContent=r.ok?j.aviso:j.erro;if(r.ok){vibra();$('cv').value=''}}
   catch(e){fs('O programa parou. Abra o Termux e digite: controle')}le()}
 function para(){if(rec){const r=rec;rec=null;r.onend=r.onerror=r.onresult=null;try{r.abort()}catch(e){}}$('fala').classList.remove('ouve')}
@@ -2247,8 +2496,28 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   $('amb').textContent=a.ambiente==null?'':'Ambiente '+g(a.ambiente);
   $('arMenos').disabled=$('arMais').disabled=a.ligado&&!a.muda_alvo;
   $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
+  pintaHora();
   chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
   if(mudou('chAr',[a.vertical,a.lados,a.economia]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia']].filter(c=>a[c[0]]!==null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
+
+/* horario do ar */
+let hAcao='desligar',hOcup=false;
+const minutos=()=>{const d=new Date();return d.getHours()*60+d.getMinutes()},dois=n=>String(n).padStart(2,'0');
+function quando(h){if(h.relogio!=null)return dois(Math.floor(h.relogio/60))+':'+dois(h.relogio%60);
+  const d=new Date(Math.round(h.fim/60)*60000);return dois(d.getHours())+':'+dois(d.getMinutes())+(d.toDateString()===new Date().toDateString()?'':' de amanhã')}
+async function marca(d,txt){if(hOcup)return;hOcup=true;pintaHora();avisa(txt);clearTimeout(tAv);
+  try{await manda('horario',d)}finally{hOcup=false;await le();pintaHora()}}
+for(const h of[1,2,3,4,6,8]){const b=document.createElement('button');b.textContent=h+' h';b.onclick=()=>{vibra();marca({acao:hAcao,em:h*60,agora:minutos()},'Marcando no ar…')};$('hEm').append(b)}
+$$('[data-h]').forEach(b=>b.onclick=()=>{vibra();hAcao=b.dataset.h;pintaHora()});
+$('fHora').onsubmit=e=>{e.preventDefault();const v=$('hh').value;if(!v){avisa('Escolha a hora.');$('hh').focus();return}
+  const[h,m]=v.split(':').map(Number);$('hh').blur();marca({acao:hAcao,relogio:h*60+m,agora:minutos()},'Marcando no ar…')};
+function pintaHora(){const H=est&&est.ar&&est.ar.horarios||{},ac=['desligar','ligar'].filter(k=>k in H);
+  $('arHora').hidden=!ac.length;if(!ac.length)return;if(!ac.includes(hAcao))hAcao=ac[0];
+  $('hAcao').hidden=ac.length<2;$$('[data-h]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.h===hAcao));
+  $('hTit').textContent=(hAcao==='ligar'?'Ligar':'Desligar')+' daqui a:';$('hh').setAttribute('aria-label','Hora para '+hAcao);
+  $$('#hEm button,#hBt,#hMarcas button').forEach(b=>b.disabled=hOcup);
+  const L=ac.filter(k=>H[k]).map(k=>[k,(k==='ligar'?'Liga às ':'Desliga às ')+quando(H[k])]);
+  if(mudou('hMarcas',L))$('hMarcas').replaceChildren(...L.map(([k,t])=>bt(t,()=>marca({acao:k,cancelar:true},'Cancelando…'),'Toque para cancelar')))}
 
 const recusa=m=>/too many/i.test(m)?'A TV bloqueou novos pedidos por enquanto. Tire a TV da tomada por 1 minuto, ligue e toque em “Tentar de novo”.':TX.negado[1]+(m?' Resposta da TV: '+m:'');
 const TX={
@@ -2413,7 +2682,17 @@ class Pedido(BaseHTTPRequestHandler):
             elif c == "selecionar":
                 g.selecionar(texto_de(d, "id"))
             elif c == "falar":
-                aviso = g.voz.fazer(texto_de(d, "texto"))
+                aviso = g.voz.fazer(texto_de(d, "texto"), d.get("agora"))
+            elif c == "horario":
+                acao = d.get("acao")
+                if acao not in ("ligar", "desligar"):
+                    raise Falha("Escolha ligar ou desligar.")
+                if d.get("cancelar"):
+                    g.lg.desmarcar(g.ar(), acao)
+                    aviso = "Horário cancelado"
+                else:
+                    fim = g.lg.marcar(g.ar(), acao, d.get("em"), d.get("relogio"), d.get("agora"))
+                    aviso = "O ar %s às %s" % ("liga" if acao == "ligar" else "desliga", relogio(fim))
             elif c == "editar":
                 g.editar(texto_de(d, "id"), *(str(d.get(k) or "") for k in ("nome", "comodo", "casa")))
             elif c == "casa":

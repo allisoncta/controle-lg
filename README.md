@@ -19,6 +19,7 @@ Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atual
 
 - Várias TVs, Roku e ares, separados por cômodo e por casa.
 - Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
+- Horário para o ar LG ligar ou desligar, gravado no próprio ar, quando o modelo aceita.
 - Botões, ordem, atalhos e cores ajustáveis na própria tela.
 
 ## Privacidade
