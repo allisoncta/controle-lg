@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.14"
+VERSAO = "1.15"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -181,12 +181,14 @@ class WebSocket:
         s.settimeout(None)
         self._s = s
         self._trava = threading.Lock()
+        self.ultimo = time.time()       # quando a TV deu o ultimo sinal de vida
 
     def _ler(self, n):
         while len(self._sobra) < n:
             parte = self._s.recv(65536)
             if not parte:
                 raise OSError("conexao encerrada")
+            self.ultimo = time.time()
             self._sobra += parte
         saida, self._sobra = self._sobra[:n], self._sobra[n:]
         return saida
@@ -354,10 +356,11 @@ def acordar(macs, ip):
             for mac in macs:
                 pacote = b"\xff" * 6 + bytes.fromhex(re.sub("[^0-9a-fA-F]", "", mac)) * 16
                 for d in destinos:
-                    try:
-                        s.sendto(pacote, (d, 9))
-                    except OSError:
-                        pass
+                    for porta in (9, 7):
+                        try:
+                            s.sendto(pacote, (d, porta))
+                        except OSError:
+                            pass
             time.sleep(0.1)
     finally:
         s.close()
@@ -485,6 +488,7 @@ class TV:
         self._numero = 0
         self._trava = threading.Lock()
         self._acordar_laco = threading.Event()
+        self._calma = 0                 # logo depois de desligar, nao religa a conversa
         self._chamando = threading.Lock()
         threading.Thread(target=self._rodar, daemon=True).start()
 
@@ -515,7 +519,7 @@ class TV:
             finally:
                 self._desligar_conexao()
             if self.ativa.is_set():
-                self._acordar_laco.wait(pausa)
+                self._acordar_laco.wait(max(pausa, self._calma - time.time()))
 
     def ativar(self):
         if not self.ativa.is_set():
@@ -631,12 +635,14 @@ class TV:
 
     @staticmethod
     def _vigiar(ws):
+        """A TV dorme sem avisar: a conexao parece aberta, mas ninguem responde."""
         try:
-            while True:
-                time.sleep(20)
+            while time.time() - ws.ultimo < 25:
                 ws.ping()
+                time.sleep(8)
         except OSError:
             pass
+        ws.fechar()
 
     def _desligar_conexao(self):
         if self._ws:
@@ -670,6 +676,8 @@ class TV:
         self._respostas.pop(ident, None)
         m = fila["m"]
         if m is None:
+            if time.time() - ws.ultimo > espera:
+                ws.fechar()             # nem sinal de vida: refaz a conexao
             raise Falha("A TV não respondeu.")
         p = m.get("payload")
         p = p if isinstance(p, dict) else {}
@@ -811,9 +819,19 @@ class TV:
         self.pedir("tv/switchInput", {"inputId": ident}, espera=10)
 
     def energia(self):
-        if self.situacao == "conectada":
-            self.pedir("system/turnOff")
+        if self.situacao == "conectada" and self._acordada():
+            try:
+                self.pedir("system/turnOff")
+            except Falha:
+                if self._ws and time.time() - self._ws.ultimo < 5:
+                    raise               # ela esta ai e recusou
+            # A TV corta o Wi-Fi sem se despedir; quem encerra a conversa e o controle.
+            self._calma = time.time() + 8
+            self.situacao = "desligada"
+            if self._ws:
+                self._ws.fechar()
             return "Desligando a TV"
+        self._calma = 0
         macs = self.cfg.get("macs")
         if not macs:
             raise Falha("Ligue a TV pelo botão dela desta vez. Depois eu aprendo a ligar.")
@@ -821,14 +839,29 @@ class TV:
             threading.Thread(target=self._chamar, args=(macs,), daemon=True).start()
         return "Pedi para a TV ligar"
 
+    def _acordada(self):
+        """Pergunta antes de desligar: a TV pode ter dormido sem avisar."""
+        ws = self._ws
+        try:
+            self.pedir("com.webos.service.tvpower/power/getPowerState", espera=2.5)
+        except Falha:
+            if ws is None or time.time() - ws.ultimo > 2.4:
+                if ws:
+                    ws.fechar()
+                self.situacao = "desligada"
+        return self.situacao == "conectada"
+
     def _chamar(self, macs):
         """Repete o chamado: no Wi-Fi, um so as vezes se perde com a TV dormindo."""
         with self._chamando:
-            fim = time.time() + 20
-            while time.time() < fim and not self.removida and self.situacao != "conectada":
-                acordar(macs, self.cfg["ip"])
-                self._acordar_laco.set()
-                time.sleep(1.5)
+            fim, seguidas = time.time() + 30, 0
+            while time.time() < fim and not self.removida and seguidas < 3:
+                # "conectada" so vale se durar: em espera, a TV aceita a conexao e avisa depois
+                seguidas = seguidas + 1 if self.situacao == "conectada" else 0
+                if not seguidas:
+                    acordar(macs, self.cfg["ip"])
+                    self._acordar_laco.set()
+                time.sleep(1)
 
     def icone(self, app):
         """Desenho do app, buscado na propria TV."""
