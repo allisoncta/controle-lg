@@ -44,3 +44,14 @@ O token da LG, o acesso da Hisense, as TVs e os ajustes ficam só no celular, em
 ## Créditos
 
 O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense não é oficial e segue o connectlife-api-connector (licença MIT).
+
+# Internet de Casa
+
+Mede a velocidade, a oscilação e as quedas da internet, mostra quem está na rede e bloqueia aparelhos. O bloqueio foi feito para o modem Sagemcom F@ST da Claro. Também roda no Termux, em um arquivo só, separado do Controle de Casa:
+
+```
+curl -fL -o internet-de-casa.py https://raw.githubusercontent.com/allisoncta/controle-lg/main/internet-de-casa.py
+python internet-de-casa.py
+```
+
+Nas próximas vezes, digite só `internet`. As medições e o acesso ao modem ficam só no celular.
