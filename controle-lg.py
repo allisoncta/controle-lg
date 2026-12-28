@@ -422,6 +422,10 @@ class Config:
         self.ares = d.get("ares") or []
         self.emissores = d.get("emissores") or []   # celulares que mandam infravermelho
         self.infra = d.get("infra") or []           # aparelhos que obedecem por eles
+        for x in self.infra:
+            # Ate a 1.20 o sinal ia longo demais e nenhum codigo funcionava: volta ao primeiro.
+            if x.get("sinal") != "curto":
+                x.update(codigos=0, sinal="curto")
         self.casa = d.get("casa") or ""     # casa mostrada na lista de aparelhos
         self.ajustes = dict(AJUSTES_PADRAO, **(d.get("ajustes") or {}))
         self.ajustes.pop("blocos", None)    # ate a 1.10 dava para montar os paineis
@@ -1938,8 +1942,6 @@ class ContaHisense:
 TECLAS_LUZ = ("mais menos desliga liga vermelho verde azul branco "
               "laranja celeste anil piscar ambar ciano roxo estrobo "
               "amarelo petroleo rosa suave volta toca avanca troca").split()
-# Repetir estas nao muda o resultado; repetir brilho ou musica mudaria.
-FIRMES_LUZ = set(TECLAS_LUZ) - set("mais menos volta toca avanca piscar estrobo suave troca".split())
 CODIGOS_LUZ = (
     (0x00, 0xEF, list(range(24))),
     (0x00, 0xFF, [0x05, 0x04, 0x06, 0x07, 0x09, 0x08, 0x0A, 0x0B, 0x0D, 0x0C, 0x0E, 0x0F,
@@ -1949,17 +1951,20 @@ CODIGOS_LUZ = (
 )
 
 
-def pulsos_nec(a, b, comando, repete=1, inteiro=1):
-    """Tempos em microssegundos: aceso, apagado, aceso..."""
+def pulsos_nec(a, b, comando, repete=0):
+    """Tempos em microssegundos: aceso, apagado, aceso...
+
+    Um aperto vai uma vez so e sem silencio no fim. Mandar o aperto repetido em um
+    envio longo nao funcionou no celular emissor (testado na lampada em 28/12/2026).
+    """
     p = [9000, 4500]
     for byte in (a, b, comando, comando ^ 0xFF):
         for i in range(8):
             p += [560, 1690 if byte >> i & 1 else 560]
     p += [560]
-    p.append(108000 - sum(p))
-    p *= inteiro
-    for _ in range(repete):         # e o que o controle manda enquanto o botao fica apertado
-        p += [9000, 2250, 560, 96190]
+    if repete:                      # e o que o controle manda enquanto o botao fica apertado
+        p.append(108000 - sum(p))
+        p += ([9000, 2250, 560, 96190] * repete)[:-1]
     return p
 
 
@@ -2074,7 +2079,7 @@ class Emissores:
         a, b, codigos = CODIGOS_LUZ[aparelho.get("codigos", 0) % len(CODIGOS_LUZ)]
         # curto troca a musica; segurando, muda o volume
         self.mandar(aparelho, pulsos_nec(a, b, codigos[TECLAS_LUZ.index(nome)],
-                                       9 if tecla in segura else 1, 3 if nome in FIRMES_LUZ else 1))
+                                       9 if tecla in segura else 0))
 
 
 REDE_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -2439,7 +2444,7 @@ class Gerente:
         uid = self.ir.conectar(codigo, ip)
         d = next((x for x in self.cfg.infra if x["emissor"] == uid), None)
         if d is None:
-            d = {"id": uuid.uuid4().hex[:8], "tipo": "luz", "emissor": uid, "codigos": 0,
+            d = {"id": uuid.uuid4().hex[:8], "tipo": "luz", "emissor": uid, "codigos": 0, "sinal": "curto",
                  "nome": "Lâmpada", "casa": self.cfg.casa}
             self.cfg.infra.append(d)
         self.selecionar("ir:" + d["id"])
