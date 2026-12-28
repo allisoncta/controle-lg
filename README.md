@@ -47,7 +47,7 @@ O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial
 
 # Internet de Casa
 
-Mede a velocidade, a oscilação e as quedas da internet, mostra quem está na rede e bloqueia aparelhos. O bloqueio foi feito para o modem Sagemcom F@ST da Claro. Também roda no Termux, em um arquivo só, separado do Controle de Casa:
+Mede a velocidade, a oscilação e as quedas da internet, mostra quem está na rede e bloqueia aparelhos: até liberar, por um tempo ou por horário. O bloqueio foi feito para o modem Sagemcom F@ST da Claro. Também roda no Termux, em um arquivo só, separado do Controle de Casa:
 
 ```
 curl -fL -o internet-de-casa.py https://raw.githubusercontent.com/allisoncta/controle-lg/main/internet-de-casa.py

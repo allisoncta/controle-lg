@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "0.3"
+VERSAO = "0.4"
 PORTA = int(os.environ.get("INTERNET_PORTA", "8770"))
 PASTA = os.path.expanduser(os.environ.get("INTERNET_PASTA", "~/.internet-de-casa"))
 MODEM = "192.168.0.1"
@@ -408,6 +408,55 @@ def _sim(v):
     return v is True or str(v).lower() in ("true", "1")
 
 
+def _itens(v):
+    """O modem as vezes embrulha a lista no nome dela."""
+    while isinstance(v, dict) and len(v) == 1:
+        v = next(iter(v.values()))
+    return v
+
+
+def _lista(v):
+    v = _itens(v)
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+# O modem guarda cada faixa em segundos do dia, sem passar da meia-noite, e os dias como 1 e 0
+# de domingo a sabado, sem os zeros da frente (segunda = 100000).
+
+FIM_DO_DIA = 86399
+
+
+def faixas_do_modem(inicio, fim, dias):
+    """Minutos do dia e dias (0 = domingo) no formato do modem. Quem passa da meia-noite vira duas faixas."""
+    def faixa(quais, a, b):
+        return {"WeekDays": "".join("01"[d in quais] for d in range(7)).lstrip("0"), "StartTime": a, "EndTime": b}
+    if inicio < fim or fim == 0:
+        return [faixa(dias, inicio * 60, fim * 60 or FIM_DO_DIA)]
+    return [faixa(dias, inicio * 60, FIM_DO_DIA), faixa([(d + 1) % 7 for d in dias], 0, fim * 60)]
+
+
+def ler_faixas(faixas):
+    """O contrario de faixas_do_modem. Devolve None se for um horario que esta tela nao sabe mostrar."""
+    try:
+        partes = []
+        for f in faixas:
+            bits = str(f["WeekDays"]).zfill(7)
+            if not re.fullmatch("[01]{7}", bits):
+                return None
+            partes.append(([d for d in range(7) if bits[d] == "1"], int(f["StartTime"]), int(f["EndTime"])))
+    except (KeyError, TypeError, ValueError):
+        return None
+    ate_o_fim = lambda b: b >= FIM_DO_DIA - 59
+    if len(partes) == 1:
+        (dias, a, b), = partes
+        return {"inicio": a // 60, "fim": 0 if ate_o_fim(b) else b // 60, "dias": dias}
+    if len(partes) == 2:
+        (cedo, a, b), (dias, c, d) = sorted(partes, key=lambda x: x[1])
+        if a == 0 and ate_o_fim(d) and b < c and cedo == sorted((x + 1) % 7 for x in dias):
+            return {"inicio": c // 60, "fim": b // 60, "dias": dias}
+    return None
+
+
 MUDO = "O modem não respondeu. Tente de novo."
 
 
@@ -416,6 +465,10 @@ class Modem:
 
     HOSTS = "Device/Hosts/Hosts"
     FILTRO = "Device/WebAccesses/MACFiltering/MACAddresses"
+    HORARIOS = "Device/Services/ParentalControl"
+    PARTES = (("TimeSlots", "TimeSlotLists", "TimeSlotList"), ("MACAddresses", "MACAddressLists", "MACAddressList"),
+              ("Restrictions", "RestrictionLists", "RestrictionList"))
+    RELOGIO = "Device/Time/CurrentLocalTime"
     LIGADO = "Device/DeviceInfo/UpTime"
     SINAL = tuple("Device/WiFi/AccessPoints/AccessPoint[@uid='%d']/AssociatedDevices" % n for n in (1, 2))
     SESSAO_VENCIDA = ("XMO_INVALID_SESSION_ERR", "XMO_AUTHENTICATION_ERR", "XMO_UNKNOWN_SESSION_ERR")
@@ -429,6 +482,8 @@ class Modem:
         self.pagina_vista = 0
         self.falhas, self.travou = 0, None
         self.filtro = {}          # endereco bloqueado -> numeros dele na lista do modem
+        self.controle, self.regras = None, []     # como veio do modem; e o que o app entende dele
+        self.relogio = ""         # hora do modem, so quando ela esta errada
         self.acordar = threading.Event()
 
     # --- conversa
@@ -517,11 +572,7 @@ class Modem:
     def _ler(self, *caminhos):
         r = self.pedir([{"method": "getValue", "xpath": c, "options": {"capability-flags": {"interface": False}}}
                         for c in caminhos])
-        def itens(v):
-            while isinstance(v, dict) and len(v) == 1:  # o modem as vezes embrulha a lista no nome dela
-                v = next(iter(v.values()))
-            return v
-        return [(e, itens(v)) for e, v in r]
+        return [(e, _itens(v)) for e, v in r]
 
     # --- acesso
 
@@ -562,8 +613,8 @@ class Modem:
     def atualizar(self):
         with self.trava:
             try:
-                (eh, hosts), (ef, filtro), (_, ligado), *sinais = self._ler(
-                    self.HOSTS, self.FILTRO, self.LIGADO, *self.SINAL)
+                (eh, hosts), (ef, filtro), (_, ligado), *sinais, (ec, controle), (_, relogio) = self._ler(
+                    self.HOSTS, self.FILTRO, self.LIGADO, *self.SINAL, self.HORARIOS, self.RELOGIO)
                 if eh or ef or not isinstance(hosts, list):
                     raise Falha("O modem não mostrou os aparelhos (%s)." % (eh or ef or "lista vazia"))
             except Falha as e:
@@ -571,6 +622,9 @@ class Modem:
                 raise
             agora = time.time()
             self._ver_reinicio(agora, ligado)
+            self._ver_horarios(None if ec else controle)
+            self._limpar_vencidas(agora)
+            self._ver_relogio(agora, relogio)
             sinal = {}
             for _, lista in sinais:
                 for x in lista if isinstance(lista, list) else []:
@@ -592,9 +646,9 @@ class Modem:
                            else "Cabo" if "PHY" in camada or x.get("InterfaceType") == "Ethernet" else "Wi-Fi",
                     "sinal": None if not isinstance(s, (int, float)) or not -100 <= s < 0
                              else "bom" if s >= -60 else "médio" if s >= -72 else "fraco"})
-            for mac in barrados:
+            for mac in [*barrados, *(r["mac"] for r in self.regras)]:
                 if not any(a["mac"] == mac for a in lista):
-                    lista.append({"mac": mac, "do_modem": "", "ip": "", "ativo": False, "bloqueado": True,
+                    lista.append({"mac": mac, "do_modem": "", "ip": "", "ativo": False, "bloqueado": mac in barrados,
                                   "eu": False, "por": "", "sinal": None})
             # Na primeira leitura todo mundo ja estava em casa; depois disso, quem aparece e novo.
             primeira = not self.h.rodar("SELECT 1 FROM aparelhos LIMIT 1")
@@ -639,6 +693,178 @@ class Modem:
                 motivo = next((e for e, _ in r if e), "")
                 raise Falha("O modem não aceitou %s. %s" % (
                     "bloquear" if sim else "liberar", ("Motivo: " + motivo) if motivo else "Nada mudou."))
+
+    # --- bloqueio por horario, na funcao "Tempo de acesso" do modem
+
+    @staticmethod
+    def _numero(caminho):
+        m = re.search(r"\[@uid='?(\d+)'?\]$", str(caminho or ""))
+        return int(m.group(1)) if m else None
+
+    def _ver_horarios(self, controle):
+        """Guarda as regras que cortam a internet de um aparelho. As de outro tipo ficam de fora."""
+        self.controle, self.regras = controle if isinstance(controle, dict) and "Rules" in controle else None, []
+        if self.controle is None:
+            return
+        faixas = {x.get("uid"): x for x in _lista(controle.get("TimeSlotLists"))}
+        donos = {x.get("uid"): x for x in _lista(controle.get("MACAddressLists"))}
+        for regra in _lista(controle.get("Rules")):
+            dono = donos.get(self._numero(regra.get("MACAddresses"))) or {}
+            mac = arrumar_mac(dono.get("MACAddresses"))
+            if not mac or _sim(dono.get("AllDevices")) or not _sim(regra.get("Enable")) \
+                    or regra.get("WANAccess") not in ("DROP", "REJECT"):
+                continue
+            f = faixas.get(self._numero(regra.get("TimeSlots"))) or {}
+            ate = re.match(r"ate-(\d+)-", str(regra.get("Alias") or ""))
+            self.regras.append({
+                "uid": regra.get("uid"), "mac": mac, "agora": regra.get("Status") == "ACTIVE",
+                "ate": int(ate.group(1)) if ate else None,   # so nos bloqueios por um tempo
+                "quando": {"inicio": 0, "fim": 0, "dias": list(range(7))} if _sim(f.get("Always"))
+                else ler_faixas(_lista(f.get("TimeSlots")))})
+
+    def _regras_de(self, mac, por_tempo):
+        return [r for r in self.regras if r["mac"] == mac and bool(r["ate"]) == por_tempo]
+
+    def _limpar_vencidas(self, agora):
+        """O modem libera sozinho na hora marcada, mas repetiria o bloqueio na outra semana: por isso apaga."""
+        uids = [r["uid"] for r in self.regras if r["ate"] and r["ate"] + 60 < agora]
+        if uids:
+            try:
+                self._apagar_regras(uids)
+                self._reler_horarios()
+            except Falha:
+                pass  # tenta de novo na proxima consulta
+
+    def _ver_relogio(self, agora, texto):
+        """Com o relogio do modem errado, o bloqueio comeca na hora errada: melhor avisar."""
+        self.relogio = ""
+        m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)", str(texto or ""))
+        if m and not str(texto).endswith("Z"):
+            ano, mes, dia, hora, minuto = map(int, m.groups())
+            try:
+                certo = abs(time.mktime((ano, mes, dia, hora, minuto, 0, 0, 0, -1)) - agora) < 600
+            except (OverflowError, ValueError):
+                certo = False
+            if not certo:
+                self.relogio = "%02d:%02d de %02d/%02d" % (hora, minuto, dia, mes)
+
+    def _numeros(self):
+        """Numeros de tudo o que existe agora na funcao de horario."""
+        return {nome: {x.get("uid") for x in _lista(self.controle.get(nome))}
+                for nome in ("Rules", *(p[1] for p in self.PARTES))}
+
+    def _reler_horarios(self):
+        (erro, v), = self._ler(self.HORARIOS)
+        self._ver_horarios(None if erro else v)
+        if self.controle is None:
+            raise Falha("O modem não mostrou os horários. Tente de novo.")
+
+    def _apagar_partes(self, numeros):
+        acoes = [{"method": "deleteChild", "xpath": "%s/%s/%s[@uid='%d']" % (self.HORARIOS, lista, item, u)}
+                 for lista, item in (("Rules", "Rule"), *(p[1:] for p in self.PARTES))
+                 for u in sorted(numeros.get(lista, ()), reverse=True)]
+        return self.pedir(acoes) if acoes else []
+
+    def _apagar_regras(self, uids):
+        """Apaga as regras e as listas que so elas usavam."""
+        regras = _lista(self.controle.get("Rules"))
+        numeros = {"Rules": set(uids)}
+        for campo, lista, _ in self.PARTES:
+            usa = lambda sai: {self._numero(r.get(campo)) for r in regras if (r.get("uid") in uids) == sai}
+            numeros[lista] = (usa(True) - usa(False)) & self._numeros()[lista]
+        return self._apagar_partes(numeros)
+
+    def _criar_regra(self, mac, quando, nome):
+        """Cria na mesma ordem que a pagina do modem. Se algo falhar, apaga o que criou."""
+        antes = self._numeros()
+        def novos():
+            return {nome: uids - antes[nome] for nome, uids in self._numeros().items()}
+        def conferir(respostas):
+            motivo = next((e for e, _ in respostas if e), "")
+            if motivo:
+                raise Falha("O modem não aceitou o horário. Motivo: " + motivo)
+        try:
+            conteudo = {"TimeSlotList": {"Always": False}, "RestrictionList": {},
+                        "MACAddressList": {"AllDevices": False, "MACAddresses": mac}}
+            conferir(self.pedir([{"method": "addChild", "xpath": "%s/%s" % (self.HORARIOS, lista),
+                                  "parameters": {"value": {item: conteudo[item]}}} for _, lista, item in self.PARTES]))
+            self._reler_horarios()
+            criados, onde = novos(), {}
+            for campo, lista, item in self.PARTES:
+                if len(criados[lista]) != 1:
+                    raise Falha("O modem não aceitou o horário. Nada mudou.")
+                onde[campo] = "%s/%s/%s[@uid='%d']" % (self.HORARIOS, lista, item, *criados[lista])
+            conferir(self.pedir(
+                [{"method": "addChild", "xpath": onde["TimeSlots"] + "/TimeSlots", "parameters": {"value": {"TimeSlot": f}}}
+                 for f in faixas_do_modem(**quando)] +
+                [{"method": "addChild", "xpath": self.HORARIOS + "/Rules", "parameters": {"value": {"Rule": dict(
+                    onde, Enable=True, Alias=nome, WANAccess="DROP",
+                    RestrictionAccess="NONE")}}}]))
+            self._reler_horarios()
+            if [(r["mac"], r["quando"]) for r in self.regras if r["uid"] not in antes["Rules"]] != [(mac, quando)]:
+                raise Falha("O modem gravou o horário de outro jeito. Apaguei para não bloquear na hora errada.")
+        except Falha:
+            try:
+                self._reler_horarios()
+                self._apagar_partes(novos())
+            except Falha:
+                pass
+            raise
+
+    def programar(self, mac, inicio=None, fim=None, dias=(), tirar=False):
+        """Troca o horario de um aparelho. Primeiro grava o novo e so depois apaga o antigo."""
+        mac = arrumar_mac(mac)
+        dias = sorted({d for d in dias if type(d) is int and 0 <= d < 7}) if isinstance(dias, (list, tuple)) else []
+        if not tirar:
+            if not all(type(x) is int and 0 <= x < 1440 for x in (inicio, fim)):
+                raise Falha("Escolha a hora de começar e a de terminar.")
+            if inicio == fim:
+                raise Falha("A hora de começar e a de terminar estão iguais.")
+            if not dias:
+                raise Falha("Escolha pelo menos um dia.")
+        self._trocar(mac, None if tirar else {"inicio": inicio, "fim": fim, "dias": dias})
+
+    def temporizar(self, mac, minutos):
+        """Bloqueia agora por alguns minutos (0 libera). Quem libera na hora e o modem, nao o celular."""
+        if type(minutos) is not int or not (minutos == 0 or 5 <= minutos <= 720):
+            raise Falha("Escolha por quanto tempo bloquear.")
+        if not minutos:
+            return self._trocar(arrumar_mac(mac), None, por_tempo=True)
+        # Comeca 10 minutos antes, para cortar ja mesmo se o relogio do modem estiver um pouco atrasado.
+        ate = int(-(-(time.time() + minutos * 60) // 60) * 60)
+        a, b = time.localtime(time.time() - 600), time.localtime(ate)
+        self._trocar(arrumar_mac(mac), {"inicio": a.tm_hour * 60 + a.tm_min, "fim": b.tm_hour * 60 + b.tm_min,
+                                        "dias": [(a.tm_wday + 1) % 7]}, por_tempo=True, ate=ate)
+
+    def _trocar(self, mac, quando, por_tempo=False, ate=None):
+        """Grava a regra nova, confere, e so depois apaga a antiga do mesmo tipo."""
+        with self.trava:
+            self.atualizar()
+            if self.controle is None:
+                raise Falha("O modem não mostrou a função de horário.")
+            alvo = next((a for a in self.lista if a["mac"] == mac), None)
+            if not alvo:
+                raise Falha("Esse aparelho não está mais na lista do modem.")
+            antigas = self._regras_de(mac, por_tempo)
+            if [(r["quando"], r["ate"]) for r in antigas] == ([(quando, ate)] if quando else []):
+                return
+            if quando:
+                if alvo["eu"]:
+                    raise Falha("Este é o seu celular. Não bloqueei.")
+                if not _sim(self.controle.get("Enable", True)):
+                    raise Falha("O controle dos pais está desligado no modem. Ligue na página dele e tente de novo.")
+                if por_tempo and self.relogio:
+                    raise Falha("O relógio do modem marca %s. Com a hora errada, ele não saberia quando liberar." % self.relogio)
+                # O nome leva um numero sorteado porque o modem pode nao aceitar dois iguais.
+                self._criar_regra(mac, quando, "%s-%s-%06d" % (
+                    "ate-%d" % ate if por_tempo else "app", mac.replace(":", ""), random.randrange(10 ** 6)))
+            if antigas:
+                self._apagar_regras([r["uid"] for r in antigas])
+            self.atualizar()
+            # So vale o que o modem mostra depois.
+            if [(r["quando"], r["ate"]) for r in self._regras_de(mac, por_tempo)] != ([(quando, ate)] if quando else []):
+                raise Falha("O modem não tirou o bloqueio antigo. Tente de novo." if antigas
+                            else "O modem não guardou o horário. Tente de novo.")
 
     def nomear(self, mac, nome):
         mac = arrumar_mac(mac)
@@ -701,12 +927,17 @@ class Modem:
             lista = []
             for a in self.lista:
                 nome, desde, novo = salvos.get(a["mac"], ("", 0, 0))
+                fixas, tempo = self._regras_de(a["mac"], False), self._regras_de(a["mac"], True)
                 lista.append(dict(a, nome=nome or a["do_modem"] or "Sem nome", meu_nome=nome,
+                                  horario={"quando": [r["quando"] for r in fixas], "agora": any(r["agora"] for r in fixas)}
+                                  if fixas else None,
+                                  ate=max([r["ate"] for r in tempo if r["ate"] > agora], default=None),
                                   novo=bool(novo and not nome and agora - desde < NOVO_POR)))
-            lista.sort(key=lambda a: (not a["bloqueado"], not a["ativo"], not a["eu"], not a["novo"],
+            lista.sort(key=lambda a: (not a["bloqueado"], not a["ate"], not a["horario"], not a["ativo"], not a["eu"], not a["novo"],
                                       a["nome"] == "Sem nome", a["nome"].lower(), a["mac"]))
         return {"entrou": bool(acesso and not acesso.get("recusado")), "usuario": (acesso or {}).get("usuario", ""),
-                "erro": self.erro, "lista": lista, "desde": self.h.ajuste("modem_desde")}
+                "erro": self.erro, "lista": lista, "tem_horario": self.controle is not None, "relogio": self.relogio,
+                "desde": self.h.ajuste("modem_desde")}
 
 
 # ---------------------------------------------------------------- atualizacao
@@ -812,6 +1043,13 @@ input:focus-visible{outline:3px solid var(--serie);outline-offset:1px}
 .ap>.eu{flex:none;text-align:right;color:var(--fraco);font-size:.875rem;max-width:35%}
 .ap.edita{display:block}.dupla{display:flex;gap:8px;margin-top:8px}
 button.perigo{background:var(--ruim);color:#1a1b1f}
+.ap.abre{flex-wrap:wrap}.esc{flex:1 0 100%;flex-wrap:wrap;margin:2px 0 6px}.esc button{flex:1 1 130px;width:auto}
+.hr{display:flex;align-items:center;gap:4px;margin-top:8px}.hr>span{flex:1}.hr b{min-width:2.9em;text-align:center;font-size:1.35rem;font-variant-numeric:tabular-nums}
+.hr button{flex:none;width:52px;min-height:52px;padding:0;font-size:1.5rem;line-height:1;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+.dias{display:flex;gap:4px;margin-top:14px}.dias button{flex:1;min-width:0;width:auto;padding:0;border-radius:12px;font-size:min(.8125rem,15px);color:var(--fraco)}
+.dias button[aria-pressed=true]{background:var(--serie);color:#1a1b1f}.resumo{margin:12px 0}button.salva{background:var(--texto);color:#1a1b1f}
+.tempos{flex:1 0 100%;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:6px 0}.tempos p{grid-column:1/-1}
+.ap .tempos button{min-width:0;padding:0;border-radius:14px;font-size:min(.9375rem,17px)}
 .novo{color:var(--meio);font-weight:600}.barrado{color:var(--ruim);font-weight:600}
 .erro{border-left:4px solid var(--ruim);padding:2px 0 2px 10px;margin-top:10px}
 [hidden]{display:none!important}
@@ -831,6 +1069,7 @@ button.perigo{background:var(--ruim);color:#1a1b1f}
 <p class="fraco" id="aviso"></p><ul id="lap"></ul>
 <details id="dfora"><summary id="sfora"></summary><ul id="lfora"></ul></details>
 <details id="dsobre"><summary>Como funciona o bloqueio</summary><p class="fraco">O aparelho bloqueado continua no Wi-Fi, mas fica sem internet até você liberar. Fica gravado no modem: vale mesmo com este celular desligado.</p>
+<p class="fraco" style="margin-top:8px">Por horário, o próprio modem corta e devolve a internet nos dias e horas que você escolher, ou depois do tempo que você marcar.</p>
 <p class="fraco" style="margin-top:8px">Alguns celulares conseguem trocar de endereço e voltar como um aparelho novo. Se isso acontecer, troque a senha do Wi-Fi.</p>
 <button id="esq" style="margin-top:12px">Esquecer o acesso ao modem</button></details></section>
 <section><h2>Velocidade</h2><div id="vel"></div>
@@ -886,26 +1125,55 @@ function mostra(){
  if(!tudo.length&&est.medidos7)$('lq').append(linha('Nenhuma queda enquanto eu media',''));
 }
 function s(t,a,x){const e=document.createElementNS(SVG,t);for(const k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
-let toque=null,edita=null,confirma=null,relogio=0,ocupado=null,erroAp='',entrando=false;
+let toque=null,edita=null,abre=null,prog=null,ocupado=null,erroAp='',entrando=false;
 const bt=(x,f,c)=>{const b=el('button',x,c);b.type='button';b.onclick=f;return b};
+const DIAS=['Dom','Seg','Ter','Qua','Qui','Sex','Sáb'],hm=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+function quais(d){const k=d.join('');return k=='0123456'?'todos os dias':k=='12345'?'seg a sex':k=='06'?'sáb e dom':d.map(x=>DIAS[x].toLowerCase()).join(', ')}
+function quando(q){return!q?'feito na página do modem':(q.inicio==q.fim?'dia inteiro':hm(q.inicio)+' às '+hm(q.fim))+', '+quais(q.dias)}
+function programa(a){
+ const l=el('li',null,'ap edita'),f=el('form'),res=el('p',null,'resumo'),er=el('p',null,'erro'),d=el('div',null,'dupla'),ok=el('button','Salvar','salva'),dd=el('div',null,'dias');er.hidden=true;er.setAttribute('role','alert');
+ const pinta=()=>{const n=prog.dias.length;res.textContent=!n?'Escolha pelo menos um dia.':prog.inicio==prog.fim?'Escolha horas diferentes.':
+   'Fica sem internet das '+hm(prog.inicio)+' às '+hm(prog.fim)+(prog.fim&&prog.fim<prog.inicio?' do dia seguinte':'')+', '+quais(prog.dias)+'.';ok.disabled=!n||prog.inicio==prog.fim};
+ f.append(el('span',a.nome));
+ for(const[k,t]of[['inicio','Bloqueia'],['fim','Libera']]){const r=el('div',null,'hr'),b=el('b',hm(prog[k]));
+  const muda=s=>{prog[k]=((Math.floor(prog[k]/30)+(s>0?1:prog[k]%30?0:-1))*30+1440)%1440;b.textContent=hm(prog[k]);pinta()};
+  // Segurar o botao anda sozinho, para nao precisar de muitos toques.
+  const passo=(x,s,nome)=>{let t1=0,t2=0,longo=false;const c=bt(x,()=>{if(!longo)muda(s);longo=false}),para=()=>{clearTimeout(t1);clearInterval(t2)};c.setAttribute('aria-label',nome+' para '+(k=='inicio'?'bloquear':'liberar'));
+   c.onpointerdown=()=>{para();longo=false;t1=setTimeout(()=>{longo=true;muda(s);t2=setInterval(()=>c.isConnected?muda(s):para(),130)},450)};
+   c.onpointerup=c.onpointerleave=c.onpointercancel=para;c.oncontextmenu=e=>e.preventDefault();return c};
+  b.setAttribute('aria-live','polite');r.append(el('span',t),passo('−',-1,'Mais cedo'),b,passo('+',1,'Mais tarde'));f.append(r)}
+ DIAS.forEach((n,i)=>{const b=bt(n,()=>{prog.dias=prog.dias.includes(i)?prog.dias.filter(x=>x!=i):[...prog.dias,i].sort();b.setAttribute('aria-pressed',prog.dias.includes(i));pinta()});b.setAttribute('aria-pressed',prog.dias.includes(i));dd.append(b)});
+ const sai=bt('Cancelar',()=>{prog=null;lista()});d.append(sai,ok);f.append(dd,res);
+ if(est.modem.relogio)f.append(el('p','O relógio do modem marca '+est.modem.relogio+'. O bloqueio segue a hora dele.','erro'));
+ f.append(er,d);pinta();
+ f.onsubmit=async e=>{e.preventDefault();f.querySelectorAll('button').forEach(b=>b.disabled=true);ok.textContent='Gravando…';er.hidden=true;
+  if(await acao('horario',prog)){prog=null;return lista()}
+  er.textContent=erroAp;er.hidden=false;erroAp='';$('eap').hidden=true;f.querySelectorAll('button').forEach(b=>b.disabled=false);ok.textContent='Salvar'};
+ l.append(f);return l}
 function aparelho(a){
+ if(prog&&prog.mac==a.mac)return programa(a);
  const l=el('li',null,'ap');
  if(edita==a.mac){l.className='ap edita';const f=el('form'),i=el('input');i.value=a.meu_nome;i.maxLength=40;i.placeholder='Exemplo: Celular da Ana';i.setAttribute('aria-label','Nome do aparelho');
   const d=el('div',null,'dupla'),ok=el('button','Salvar');d.append(bt('Cancelar',()=>{edita=null;lista()}),ok);
   f.append(el('span',(a.do_modem?a.do_modem+', ':'')+'endereço '+a.mac,'fraco'),i,d);
   f.onsubmit=async e=>{e.preventDefault();ok.disabled=true;await acao('nome',{mac:a.mac,nome:i.value});edita=null;lista()};l.append(f);setTimeout(()=>i.focus());return l}
- const n=bt('',()=>{edita=a.mac;confirma=null;lista()},'nome'),d=el('span',null,'fraco');n.append(el('span',a.nome));n.setAttribute('aria-label',a.nome+', mudar o nome');
- const p=[];if(a.bloqueado)d.append(el('span','Bloqueado','barrado'));else if(a.novo)d.append(el('span','Novo','novo'));
+ const n=bt('',()=>{edita=a.mac;abre=null;lista()},'nome'),d=el('span',null,'fraco');n.append(el('span',a.nome));n.setAttribute('aria-label',a.nome+', mudar o nome');
+ const p=[];const H=a.horario;if(a.bloqueado)d.append(el('span','Bloqueado','barrado'));else if(a.ate)d.append(el('span','Bloqueado até '+(dia(a.ate)=='Hoje'?'':'amanhã, ')+hora(a.ate),'barrado'));else if(H&&H.agora)d.append(el('span','Sem internet agora','barrado'));else if(a.novo)d.append(el('span','Novo','novo'));
  if(a.ativo){p.push(a.por);if(a.sinal&&a.por!='Cabo')p.push('sinal '+a.sinal)}else p.push('desconectado');if(a.nome=='Sem nome')p.push('final '+a.mac.slice(-5));
- d.append((d.firstChild?', ':'')+p.join(', '));n.append(d);l.append(n);
+ d.append((d.firstChild?', ':'')+p.join(', '));n.append(d);if(H)n.append(el('span','Bloqueio: '+H.quando.map(quando).join('; '),'fraco'));l.append(n);
  if(a.eu)l.append(el('span','Este celular','eu'));
- else{const c=confirma==a.mac,b=bt(ocupado==a.mac?'Aguarde…':a.bloqueado?'Liberar':c?'Confirmar':'Bloquear',()=>{
-   if(!a.bloqueado&&!c){confirma=a.mac;clearTimeout(relogio);relogio=setTimeout(()=>{confirma=null;edita||lista()},5000);return lista()}
-   confirma=null;ocupado=a.mac;lista();acao('bloquear',{mac:a.mac,sim:!a.bloqueado}).then(()=>{ocupado=null;lista()})},c?'perigo':'');
-  b.disabled=!!ocupado;b.setAttribute('aria-label',b.textContent+' '+a.nome);l.append(b)}
+ else{const c=abre==a.mac,faz=(r,x)=>{abre=null;ocupado=a.mac;lista();acao(r,Object.assign({mac:a.mac},x)).then(()=>{ocupado=null;lista()})},
+   b=bt(ocupado==a.mac?'Aguarde…':a.bloqueado||a.ate?'Liberar':c?'Fechar':H?'Horário':'Bloquear',()=>{if(a.bloqueado)return faz('bloquear',{sim:false});if(a.ate)return faz('tempo',{minutos:0});abre=c?null:a.mac;lista()});
+  b.disabled=!!ocupado;b.setAttribute('aria-label',b.textContent+' '+a.nome);l.append(b);
+  if(c&&!a.bloqueado&&!a.ate){l.className='ap abre';b.setAttribute('aria-expanded','true');
+   if(est.modem.tem_horario){const g=el('div',null,'tempos');g.append(el('p','Bloquear agora e voltar sozinho em:','fraco'));for(const[x,m]of[['15 min',15],['30 min',30],['45 min',45],['1 h',60],['2 h',120],['3 h',180],['4 h',240],['8 h',480]])g.append(bt(x,()=>faz('tempo',{minutos:m})));l.append(g)}
+   const e=el('div',null,'dupla esc');
+   e.append(bt('Até eu liberar',()=>faz('bloquear',{sim:true}),'perigo'));
+   if(est.modem.tem_horario)e.append(bt(H?'Mudar horário':'Por horário',()=>{const q=H&&H.quando[0]||{inicio:1320,fim:360,dias:[0,1,2,3,4,5,6]};abre=null;prog={mac:a.mac,inicio:q.inicio,fim:q.fim,dias:[...q.dias]};lista()}));
+   if(H)e.append(bt('Tirar horário',()=>faz('horario',{tirar:true})));l.append(e)}}
  return l}
 function lista(){
- const t=est.modem.lista||[],em=t.filter(a=>a.ativo||a.bloqueado),fo=t.filter(a=>!a.ativo&&!a.bloqueado);
+ const t=est.modem.lista||[],em=t.filter(a=>a.ativo||a.bloqueado||a.horario||a.ate),fo=t.filter(a=>!em.includes(a));
  $('lap').replaceChildren(...em.map(aparelho));$('lfora').replaceChildren(...fo.map(aparelho));
  $('dfora').hidden=!fo.length;$('sfora').textContent='Já passaram por aqui ('+fo.length+')'}
 function aparelhos(){
@@ -915,7 +1183,7 @@ function aparelhos(){
  $('aviso').textContent=!casa?'Aparece quando você estiver no Wi-Fi de casa.':m.entrou&&!m.lista&&!e?'Buscando os aparelhos…':ver?'Toque no nome para mudar.':'';
  const n=(m.lista||[]).filter(a=>a.ativo).length;$('conta').textContent=ver?n+(n==1?' conectado':' conectados'):'';
  $('ent').disabled=entrando;$('ent').textContent=entrando?'Entrando…':'Entrar no modem';
- if(ver){if(!edita)lista()}else{edita=null;$('dfora').hidden=true}}
+ if(ver){if(!edita&&!prog)lista()}else{edita=prog=null;$('dfora').hidden=true}}
 async function acao(r,d){erroAp='';try{const x=await fetch('/api/'+r,{method:'POST',headers:{'X-Internet':'1'},body:JSON.stringify(d||{})});if(!x.ok)erroAp=(await x.json()).erro}
  catch(e){erroAp='Não deu certo. Tente de novo.'}await busca();return!erroAp}
 function grafico(){
@@ -1009,7 +1277,7 @@ class Pedido(BaseHTTPRequestHandler):
             m.e_minha_casa()
         elif self.path == "/api/automatico" and isinstance(d, dict):
             m.h.ajustar("automatico", bool(d.get("ligado")))
-        elif self.path in ("/api/entrar", "/api/bloquear", "/api/nome", "/api/esquecer"):
+        elif self.path in ("/api/entrar", "/api/bloquear", "/api/horario", "/api/tempo", "/api/nome", "/api/esquecer"):
             try:
                 self._modem(self.server.modem, m, d if isinstance(d, dict) else {})
             except Falha as e:
@@ -1038,6 +1306,10 @@ class Pedido(BaseHTTPRequestHandler):
             raise Falha("Isso só funciona no Wi-Fi de casa.")
         if self.path == "/api/bloquear":
             return modem.bloquear(d.get("mac"), d.get("sim") is True)
+        if self.path == "/api/horario":
+            return modem.programar(d.get("mac"), d.get("inicio"), d.get("fim"), d.get("dias"), d.get("tirar") is True)
+        if self.path == "/api/tempo":
+            return modem.temporizar(d.get("mac"), d.get("minutos"))
         usuario, senha = str(d.get("usuario", "")).strip(), str(d.get("senha", ""))
         if not usuario or not senha:
             raise Falha("Preencha o usuário e a senha do modem.")
