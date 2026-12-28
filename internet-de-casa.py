@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "0.2"
+VERSAO = "0.3"
 PORTA = int(os.environ.get("INTERNET_PORTA", "8770"))
 PASTA = os.path.expanduser(os.environ.get("INTERNET_PASTA", "~/.internet-de-casa"))
 MODEM = "192.168.0.1"
@@ -54,8 +54,10 @@ LIMITE_BAIXAR = 150e6    # bytes por teste, para nao gastar a franquia
 LIMITE_ENVIAR = 60e6
 OSCILA_MS = 30           # variacao media que ja atrapalha chamada de video e jogo
 OSCILA_FALHAS = 0.03
-LISTAR_ABERTA = 10       # segundos entre consultas ao modem com a pagina aberta
-LISTAR_FECHADA = 120
+SAIDA_CURTA = 2 * 3600   # sair do Wi-Fi por menos que isso pode ter sido queda dele
+LISTAR_ABERTA = 30       # segundos entre consultas ao modem com a pagina aberta
+LISTAR_FECHADA = 600     # o painel do modem e fraco: consultar pouco para nao atrapalhar
+ESPERA_TRAVADO = (60, 180, 600)  # quando ele nao responde, espera cada vez mais
 NOVO_POR = 7 * 86400     # tempo em que um aparelho desconhecido leva o aviso "Novo"
 
 
@@ -237,6 +239,7 @@ class Medidor:
         self.minuto = 0
         self.conferida = None     # ip do Wi-Fi em que a identidade do modem ja foi conferida
         self.outra_casa = False
+        self.saiu = 0             # ultima medicao antes de o celular sair do Wi-Fi
         # O programa pode ter sido fechado no meio de uma queda.
         self.h.rodar("UPDATE quedas SET fim=-visto WHERE fim IS NULL")
 
@@ -259,6 +262,8 @@ class Medidor:
         if self.ultima and agora - self.ultima > SEM_MEDIR:
             self._parou()
         if not wifi or wifi.rsplit(".", 1)[0] != MODEM.rsplit(".", 1)[0]:
+            if self.em_casa() and self.ultima:
+                self.saiu = self.ultima
             self._parou()
             self.conferida, self.situacao = None, "fora"
             return
@@ -266,12 +271,18 @@ class Medidor:
         if casa is None:
             self.situacao = "perguntar"
             return
-        modem = tempo_de_resposta((MODEM, PORTA_MODEM))
+        modem = None
+        if self.conferida != wifi:
+            modem = tempo_de_resposta((MODEM, PORTA_MODEM))
         if self.conferida != wifi and modem is not None:
             identidade = identidade_do_modem()
             self.outra_casa = bool(casa and identidade and identidade != casa)
             self.conferida = wifi
             if not self.outra_casa:
+                if self.saiu and agora - self.saiu < SAIDA_CURTA:
+                    self.h.rodar("INSERT INTO quedas(inicio,visto,fim,causa) VALUES(?,?,?,'saida')",
+                                 self.saiu, agora, agora)
+                self.saiu = 0
                 self._chegou(agora)
         if self.outra_casa:
             self.situacao = "outra"
@@ -285,6 +296,8 @@ class Medidor:
                 internet = tempo_de_resposta(alvo)
                 if internet is not None:
                     break
+        if internet is None and modem is None:  # so incomoda o modem quando ha duvida
+            modem = tempo_de_resposta((MODEM, PORTA_MODEM))
         self.anotar(agora, internet, modem is not None or not pelo_wifi)
 
     def anotar(self, agora, internet, modem_ok):
@@ -395,6 +408,9 @@ def _sim(v):
     return v is True or str(v).lower() in ("true", "1")
 
 
+MUDO = "O modem não respondeu. Tente de novo."
+
+
 class Modem:
     """Conversa com o modem pela mesma porta que a pagina dele usa (/cgi/json-req)."""
 
@@ -411,6 +427,8 @@ class Modem:
         self.sessao, self.senha_do_servidor, self.ficha, self.pedido = 0, "", None, 0
         self.lista, self.erro, self.lida = None, "", 0
         self.pagina_vista = 0
+        self.falhas, self.travou = 0, None
+        self.filtro = {}          # endereco bloqueado -> numeros dele na lista do modem
         self.acordar = threading.Event()
 
     # --- conversa
@@ -439,7 +457,7 @@ class Modem:
             resposta = json.loads(dados.decode("utf-8", "replace"))["reply"]
             erro = resposta["error"]["description"]
         except (OSError, http.client.HTTPException):
-            raise Falha("O modem não respondeu. Tente de novo.")
+            raise Falha(MUDO)
         except (ValueError, KeyError, TypeError):
             raise Falha("O modem respondeu de um jeito que eu não conheço.")
         finally:
@@ -533,12 +551,6 @@ class Modem:
 
     # --- aparelhos
 
-    def bloqueados(self):
-        erro, itens = self._ler(self.FILTRO)[0]
-        if erro:
-            raise Falha("O modem não mostrou a lista de bloqueados (%s)." % erro)
-        return self._por_mac(itens)
-
     @staticmethod
     def _por_mac(itens):
         saida = {}
@@ -588,7 +600,7 @@ class Modem:
             primeira = not self.h.rodar("SELECT 1 FROM aparelhos LIMIT 1")
             for a in lista:
                 self.h.rodar("INSERT OR IGNORE INTO aparelhos VALUES(?,'',?,?)", a["mac"], agora, int(not primeira))
-            self.lista, self.erro, self.lida = lista, "", agora
+            self.lista, self.filtro, self.erro, self.lida = lista, barrados, "", agora
 
     def _ver_reinicio(self, agora, ligado):
         try:
@@ -610,7 +622,7 @@ class Modem:
                 raise Falha("Esse aparelho não está mais na lista do modem.")
             if sim and alvo["eu"]:
                 raise Falha("Este é o seu celular. Não bloqueei.")
-            uids = self.bloqueados().get(mac, [])
+            uids = self.filtro.get(mac, [])
             if sim and not uids:
                 r = self.pedir([{"method": "addChild", "xpath": self.FILTRO,
                                  "parameters": {"value": {"MACAddress": {"MACAddress": mac}}}}])
@@ -623,7 +635,7 @@ class Modem:
                 r = [("", None)]
             self.atualizar()
             # So vale o que o modem mostra depois: a resposta do comando sozinha nao prova nada.
-            if (mac in self.bloqueados()) != bool(sim):
+            if (mac in self.filtro) != bool(sim):
                 motivo = next((e for e, _ in r if e), "")
                 raise Falha("O modem não aceitou %s. %s" % (
                     "bloquear" if sim else "liberar", ("Motivo: " + motivo) if motivo else "Nada mudou."))
@@ -636,22 +648,51 @@ class Modem:
 
     def rodar(self, medidor):
         while True:
-            aberta = time.time() - self.pagina_vista < 15
-            acesso = self.h.ajuste("modem")
-            if acesso and not acesso.get("recusado") and medidor.em_casa() and not medidor.testando:
-                try:
-                    self.atualizar()
-                except Falha:
-                    pass
-                except Exception as e:  # a lista nunca pode derrubar o resto
-                    self.erro = "Não consegui ler a lista do modem."
-                    print("Falha ao listar:", e)
+            espera = self.passo(medidor)
             self.acordar.clear()
-            self.acordar.wait(LISTAR_ABERTA if aberta else LISTAR_FECHADA)
+            self.acordar.wait(espera)
+
+    def passo(self, medidor):
+        """Consulta o modem se for hora e devolve quantos segundos esperar ate a proxima vez."""
+        aberta = time.time() - self.pagina_vista < 15
+        acesso = self.h.ajuste("modem")
+        if acesso and not acesso.get("recusado") and medidor.em_casa() and not medidor.testando:
+            try:
+                self.atualizar()
+                self._destravou()
+            except Falha:
+                return self._nao_respondeu(medidor.situacao == "casa")
+            except Exception as e:  # a lista nunca pode derrubar o resto
+                self.erro = "Não consegui ler a lista do modem."
+                print("Falha ao listar:", e)
+        return LISTAR_ABERTA if aberta else LISTAR_FECHADA
+
+    def _nao_respondeu(self, com_internet):
+        """Anota quando a internet funciona mas o painel do modem nao responde: serve de prova para a Claro."""
+        agora = time.time()
+        self.falhas += 1
+        if self.erro == MUDO and com_internet:
+            if self.falhas == 1:
+                self.desde_falha = agora
+            elif not self.travou:
+                with self.h.trava:
+                    self.h.rodar("INSERT INTO quedas(inicio,visto,causa) VALUES(?,?,'painel')", self.desde_falha, agora)
+                    self.travou = self.h.rodar("SELECT max(id) FROM quedas")[0][0]
+            if self.travou:
+                self.h.rodar("UPDATE quedas SET visto=? WHERE id=?", agora, self.travou)
+                self.erro = ("O painel do modem travou. Se o Wi-Fi também sumir, "
+                             "tire o modem da tomada por 10 segundos. Não aperte o Reset.")
+        return ESPERA_TRAVADO[min(self.falhas, len(ESPERA_TRAVADO)) - 1]
+
+    def _destravou(self):
+        if self.travou:
+            agora = time.time()
+            self.h.rodar("UPDATE quedas SET visto=?, fim=? WHERE id=?", agora, agora, self.travou)
+        self.falhas, self.travou = 0, None
 
     def estado(self):
         agora = time.time()
-        if agora - self.pagina_vista > 15:
+        if agora - self.pagina_vista > 15 and agora - self.lida > LISTAR_ABERTA and not self.falhas:
             self.acordar.set()  # a pagina acabou de abrir: atualiza ja
         self.pagina_vista = agora
         acesso, lista = self.h.ajuste("modem"), None
@@ -800,7 +841,7 @@ button.perigo{background:var(--ruim);color:#1a1b1f}
 <p class="fraco">Tempo de resposta, em ms. Quanto mais baixo e reto, melhor.</p>
 <div id="graf"></div><p class="fraco" id="dica"></p>
 <details id="dosc"><summary>Ver em números, por hora</summary><ul id="losc"></ul></details></section>
-<section><h2>Quedas em 7 dias</h2><p class="fraco" id="cob"></p><ul id="lq"></ul></section>
+<section><h2>Quedas e falhas em 7 dias</h2><p class="fraco" id="cob"></p><ul id="lq"></ul></section>
 <section><div class="topo"><h2>Atualização</h2><span class="fraco" id="ver"></span></div>
 <p id="pat" class="fraco" role="status">Suas medições, nomes e o acesso ao modem continuam salvos.</p>
 <button id="atu" style="margin-top:12px">Procurar versão nova</button></section>
@@ -814,7 +855,7 @@ return x==0?'Hoje':x==1?'Ontem':d.toLocaleDateString('pt-BR',{day:'2-digit',mont
 function dura(s){s=Math.max(1,Math.round(s));if(s<60)return s+' s';const m=Math.round(s/60);if(m<60)return m+' min';return Math.floor(m/60)+' h'+(m%60?' '+m%60+' min':'')}
 const SIT={iniciando:['','Começando a medir'],fora:['','Fora do Wi-Fi de casa. Medição parada.'],outra:['','Este Wi-Fi não é o da sua casa. Medição parada.'],
 perguntar:['meio','Falta confirmar o Wi-Fi'],conferindo:['meio','Conferindo uma falha'],queda:['ruim','Sem internet agora'],casa:['bom','Internet funcionando']};
-const CAUSA={operadora:'Internet da Claro',wifi:'Wi-Fi ou modem'};
+const CAUSA={operadora:'Internet da Claro',wifi:'Wi-Fi ou modem',saida:'Celular fora do Wi-Fi. Caiu ou você saiu',painel:'Painel do modem travado, com internet'};
 function linha(a,b){const l=el('li');l.append(el('span',a),el('span',b));return l}
 function mostra(){
  $('ver').textContent='Versão '+est.versao;const s=SIT[est.situacao];$('sit').className='sit '+s[0];$('sit').lastChild.textContent=s[1];
@@ -831,7 +872,7 @@ function mostra(){
  $('medir').disabled=est.testando||!emcasa;$('medir').textContent=est.testando?'Medindo…':emcasa?'Medir agora':'Só mede no Wi-Fi de casa';
  $('dvel').hidden=v.length<2;$('lvel').replaceChildren(...v.slice(1).map(x=>linha(dia(x.t)+', '+hora(x.t),nu(x.baixar)+' / '+nu(x.enviar)+' Mb/s')));
  $('auto').checked=est.automatico;
- $('osc').textContent=est.oscila==null?'':est.oscila?'▲ Oscilando':'✓ Estável';$('osc').style.color=est.oscila?'var(--meio)':'var(--bom)';
+ $('osc').textContent=est.oscila==null||!emcasa?'':est.oscila?'▲ Oscilando':'✓ Estável';$('osc').style.color=est.oscila?'var(--meio)':'var(--bom)';
  grafico();
  const h={};for(const[t,m,f]of est.minutos){const k=Math.floor(t/3600)*3600;(h[k]=h[k]||[]).push([m,f])}
  $('losc').replaceChildren(...Object.keys(h).sort((a,b)=>b-a).map(k=>{const ms=h[k].map(x=>x[0]).filter(x=>x!=null);
@@ -842,7 +883,7 @@ function mostra(){
  const tudo=[...q,...est.reinicios.map(t=>({inicio:t,re:1}))].sort((a,b)=>b.inicio-a.inicio);
  $('lq').replaceChildren(...tudo.map(x=>{if(x.re)return linha(dia(x.inicio)+', '+hora(x.inicio),'O modem religou');const l=el('li'),a=el('span',dia(x.inicio)+', '+hora(x.inicio));a.append(el('br'),el('span',CAUSA[x.causa],'fraco'));
   l.append(a,el('span',x.fim==null?'agora, há '+dura(est.agora-x.inicio):x.fim<0?'pelo menos '+dura(-x.fim-x.inicio):dura(x.fim-x.inicio)));return l}));
- if(!q.length&&est.medidos7)$('lq').append(linha('Nenhuma queda enquanto eu media',''));
+ if(!tudo.length&&est.medidos7)$('lq').append(linha('Nenhuma queda enquanto eu media',''));
 }
 function s(t,a,x){const e=document.createElementNS(SVG,t);for(const k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
 let toque=null,edita=null,confirma=null,relogio=0,ocupado=null,erroAp='',entrando=false;
@@ -885,7 +926,8 @@ function grafico(){
  const c=s('svg',{viewBox:`0 0 ${W} ${H}`,height:H,role:'img','aria-label':'Tempo de resposta nas últimas 24 horas'});
  for(const v of[0,passo,mx])c.append(s('line',{x1:L,x2:W,y1:y(v),y2:y(v),stroke:'var(--linha)','stroke-width':1}),s('text',{x:L-6,y:y(v)+4,'text-anchor':'end'},v));
  c.append(s('text',{x:L,y:H-3},hora(ini)),s('text',{x:W,y:H-3,'text-anchor':'end'},'agora'));
- for(const q of est.quedas){const a=q.inicio,b=q.fim==null?fim:Math.abs(q.fim);if(b<ini)continue;const xa=x(Math.max(a,ini));
+ const semnet=est.quedas.filter(q=>q.causa=='operadora'||q.causa=='wifi');
+ for(const q of semnet){const a=q.inicio,b=q.fim==null?fim:Math.abs(q.fim);if(b<ini)continue;const xa=x(Math.max(a,ini));
   c.append(s('rect',{x:xa,y:T,width:Math.max(3,x(b)-xa),height:H-B-T,fill:'var(--ruim)',opacity:.55}))}
  // Junta os minutos em blocos de pelo menos 2 px e corta a linha onde nao houve medicao.
  const bloco=Math.max(60,Math.ceil((fim-ini)/((W-L)/2)/60)*60);let d='',ult=null,ac=null;const pts=[];
@@ -897,7 +939,7 @@ function grafico(){
   mira.replaceChildren(s('line',{x1:x(p.t),x2:x(p.t),y1:T,y2:H-B,stroke:'var(--fraco)'}),s('circle',{cx:x(p.t),cy:y(p.v),r:5,fill:'var(--serie)',stroke:'var(--cartao)','stroke-width':2}));
   $('dica').textContent=dia(p.t)+', '+hora(p.t)+': '+Math.round(p.v)+' ms'};
  for(const e of['pointerdown','pointermove'])c.addEventListener(e,v=>marca(v.clientX-c.getBoundingClientRect().left));
- g.append(c);if(toque!=null)marca(toque);else $('dica').textContent=est.quedas.some(q=>Math.abs(q.fim??fim)>=ini)?'Faixa vermelha: sem internet. Toque para ver a hora.':'Toque no gráfico para ver a hora.';
+ g.append(c);if(toque!=null)marca(toque);else $('dica').textContent=semnet.some(q=>Math.abs(q.fim??fim)>=ini)?'Faixa vermelha: sem internet. Toque para ver a hora.':'Toque no gráfico para ver a hora.';
 }
 async function busca(){try{est=await(await fetch('/api/estado')).json();mostra()}catch(e){$('sit').className='sit ruim';$('sit').lastChild.textContent='Ferramenta fechada. Abra o Termux e digite: internet'}}
 async function manda(r,d){await fetch('/api/'+r,{method:'POST',headers:{'X-Internet':'1'},body:JSON.stringify(d||{})}).catch(()=>{});busca()}
