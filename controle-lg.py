@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.21"
+VERSAO = "1.22"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -264,9 +264,47 @@ def meu_ip():
         s.close()
 
 
-def procurar_ssdp(espera=3.0):
-    achadas = {}
-    tipo = "urn:lge-com:service:webos-second-screen:1"
+class Uso:
+    """Sabe se alguem esta com a pagina aberta: ela pergunta o estado a cada segundo.
+
+    Sem ninguem usando, o controle nao procura nem tenta conectar em nada. Insistir
+    a noite toda em uma TV desligada pesa no Wi-Fi da casa.
+    """
+    FOLGA = 20                      # segundos sem a pagina ate considerar fechada
+
+    def __init__(self):
+        self._visto = 0
+        self._mudou = threading.Condition()
+        self.vez = 0                # muda cada vez que a pagina volta a ser usada
+
+    def marcar(self):
+        with self._mudou:
+            if not self.agora():
+                self.vez += 1
+            self._visto = time.time()
+            self._mudou.notify_all()
+
+    def agora(self):
+        return 0 <= time.time() - self._visto < self.FOLGA
+
+    def esperar(self):
+        with self._mudou:
+            while not self.agora():
+                self._mudou.wait()
+
+
+USO = Uso()
+VARRENDO = threading.Lock()
+
+
+def varrer(teste, alvos):
+    """Testa os enderecos da rede, uma busca por vez e poucos juntos, para nao afogar o modem."""
+    with VARRENDO, ThreadPoolExecutor(24) as grupo:
+        return [a for a in grupo.map(teste, alvos) if a]
+
+
+def _perguntar_ssdp(tipo, espera):
+    """Uma pergunta so para a rede toda. Devolve (ip, resposta) de quem respondeu."""
     msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
            'MAN: "ssdp:discover"\r\nMX: 2\r\nST: %s\r\n\r\n' % tipo).encode()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -278,21 +316,32 @@ def procurar_ssdp(espera=3.0):
         while time.time() < fim:
             s.settimeout(max(0.1, fim - time.time()))
             dados, origem = s.recvfrom(4096)
-            texto = dados.decode("utf-8", "replace")
-            if "lge-com" not in texto.lower():
-                continue
-            nome = re.search(r"(?im)^DLNADeviceName\.lge\.com:\s*(.+?)\s*$", texto)
-            uid = re.search(r"(?im)^USN:\s*uuid:([0-9a-f-]+)", texto)
-            achadas[origem[0]] = {
-                "ip": origem[0],
-                "nome": urllib.parse.unquote(nome.group(1)) if nome else "TV LG",
-                "uid": uid.group(1).lower() if uid else "",
-            }
+            yield origem[0], dados.decode("utf-8", "replace")
     except OSError:
         pass
     finally:
         s.close()
+
+
+def procurar_ssdp(espera=3.0):
+    achadas = {}
+    for ip, texto in _perguntar_ssdp("urn:lge-com:service:webos-second-screen:1", espera):
+        if "lge-com" not in texto.lower():
+            continue
+        nome = re.search(r"(?im)^DLNADeviceName\.lge\.com:\s*(.+?)\s*$", texto)
+        uid = re.search(r"(?im)^USN:\s*uuid:([0-9a-f-]+)", texto)
+        achadas[ip] = {
+            "ip": ip,
+            "nome": urllib.parse.unquote(nome.group(1)) if nome else "TV LG",
+            "uid": uid.group(1).lower() if uid else "",
+        }
     return list(achadas.values())
+
+
+def procurar_rokus(espera=3.0):
+    """Os Rokus tambem respondem a pergunta geral, sem precisar testar cada endereco."""
+    ips = {ip for ip, texto in _perguntar_ssdp("roku:ecp", espera) if "roku" in texto.lower()}
+    return [a for a in map(_testar_roku, sorted(ips)) if a]
 
 
 def _testar_ip(ip):
@@ -332,18 +381,18 @@ def _testar_roku(ip):
 
 
 def procurar_tvs():
-    achadas = procurar_ssdp()
+    achadas, rokus = procurar_ssdp(), procurar_rokus()
     ip = meu_ip()
     # So varre redes tipicas de casa; nunca a rede de dados moveis.
     if ip and (ip.startswith("192.168.") or ip.startswith("172.")) \
             and ipaddress.ip_address(ip).is_private:
         base = ip.rsplit(".", 1)[0]
         alvos = [x for x in ("%s.%d" % (base, i) for i in range(1, 255)) if x != ip]
-        with ThreadPoolExecutor(64) as grupo:
-            if not achadas:
-                achadas = [a for a in grupo.map(_testar_ip, alvos) if a]
-            achadas += [a for a in grupo.map(_testar_roku, alvos) if a]
-    return achadas
+        if not achadas:
+            achadas = varrer(_testar_ip, alvos)
+        if not rokus:
+            rokus = varrer(_testar_roku, alvos)
+    return achadas + rokus
 
 
 def acordar(macs, ip):
@@ -519,6 +568,7 @@ class TV:
         self._acordar_laco = threading.Event()
         self._calma = 0                 # logo depois de desligar, nao religa a conversa
         self._chamando = threading.Lock()
+        self._busca = None              # em que vez de uso ja procurou a TV na rede
         self.alerta = ""                # o que houve no ultimo pedido de ligar que nao deu certo
         threading.Thread(target=self._rodar, daemon=True).start()
 
@@ -528,6 +578,11 @@ class TV:
         while not self.removida:
             if not self.ativa.is_set():
                 self.ativa.wait()
+                falhas = 0
+                self.situacao = "conectando"
+                continue
+            if not USO.agora():         # ninguem usando: deixa a rede em paz
+                USO.esperar()
                 falhas = 0
                 self.situacao = "conectando"
                 continue
@@ -544,7 +599,8 @@ class TV:
                 falhas += 1
                 if self.ativa.is_set():
                     self.situacao = "desligada"
-                    if falhas % 6 == 2:
+                    if falhas >= 2 and self._busca != USO.vez:
+                        self._busca = USO.vez
                         self._seguir_tv()
             finally:
                 self._desligar_conexao()
@@ -568,6 +624,7 @@ class TV:
     def tentar(self):
         if self.motivo:                # autorizacao antiga nao vale mais: pede outra
             self.cfg.pop("chave", None)
+        self._busca = None
         self.situacao = "conectando"
         self._recomecar()
 
@@ -900,7 +957,11 @@ class TV:
         with self._chamando:
             self.alerta = ""
             fim, seguidas, sinais, erro, atendeu = time.time() + 45, 0, 0, "", False
+            procura = time.time() + 12
             while time.time() < fim and not self.removida and seguidas < 3:
+                USO.marcar()                    # termina de ligar mesmo se a pagina fechar
+                if time.time() > procura:       # pode ter acordado com outro endereco
+                    self._busca, procura = None, time.time() + 12
                 # "conectada" so vale se durar: em espera, a TV aceita a conexao e avisa depois
                 seguidas = seguidas + 1 if self.situacao == "conectada" else 0
                 if not seguidas:
@@ -966,6 +1027,9 @@ class Roku:
         self.ativa = threading.Event()
         self.removida = False
         self._ja = threading.Event()
+        self._busca = None                      # em que vez de uso ja procurou na rede
+        self._varrer = False                    # so quando a pessoa pede: testa a rede toda
+        self._varreu = 0
         threading.Thread(target=self._rodar, daemon=True).start()
 
     def _http(self, metodo, caminho, espera=5):
@@ -990,6 +1054,11 @@ class Roku:
                 self.situacao = "conectando"
                 falhas = 0
                 continue
+            if not USO.agora():         # ninguem usando: deixa a rede em paz
+                USO.esperar()
+                self.situacao = "conectando"
+                falhas = 0
+                continue
             self._ja.clear()
             d = roku_info(self.cfg["ip"])
             if d is not None and self.cfg.get("uid", "").startswith("roku-") \
@@ -999,10 +1068,11 @@ class Roku:
                 falhas += 1
                 if falhas >= 2 or self.situacao != "conectada":
                     self.situacao = "desligada"
-                if falhas % 12 == 3:
+                if self._varrer or (falhas >= 2 and self._busca != USO.vez):
+                    self._busca = USO.vez
                     self._seguir()
             else:
-                falhas = 0
+                falhas, self._varrer = 0, False
                 self.eh_tv = d.get("is-tv") == "true"
                 self._guardar(d)
                 self.ligada = not self.eh_tv or d.get("power-mode") == "PowerOn"
@@ -1010,7 +1080,7 @@ class Roku:
                 self.situacao = "conectada" if self.ligada else "desligada"
                 if not self.apps:
                     self._ler_apps()
-            self._ja.wait(5)
+            self._ja.wait(1 if falhas == 1 else 5)
 
     def _ler_apps(self):
         try:
@@ -1033,16 +1103,22 @@ class Roku:
 
     def _seguir(self):
         """O roteador pode ter trocado o IP do Roku."""
-        ip = meu_ip()
-        if not ip or not ip.startswith("192.168.") or not self.cfg.get("uid"):
+        completa, self._varrer = self._varrer, False
+        if not self.cfg.get("uid") or self._achou(procurar_rokus()):
             return
-        base = ip.rsplit(".", 1)[0]
-        with ThreadPoolExecutor(64) as g:
-            for a in g.map(_testar_roku, ["%s.%d" % (base, i) for i in range(1, 255)]):
-                if a and a["uid"] == self.cfg["uid"] and a["ip"] != self.cfg["ip"]:
-                    self.cfg["ip"] = a["ip"]
-                    self._salvar()
-                    self._ja.set()
+        ip = meu_ip()
+        if completa and ip and ip.startswith("192.168.") and time.time() - self._varreu > 60:
+            base = ip.rsplit(".", 1)[0]
+            self._achou(varrer(_testar_roku, ["%s.%d" % (base, i) for i in range(1, 255)]))
+            self._varreu = time.time()
+
+    def _achou(self, lista):
+        a = next((a for a in lista if a["uid"] == self.cfg["uid"]), None)
+        if a and a["ip"] != self.cfg["ip"]:
+            self.cfg["ip"] = a["ip"]
+            self._salvar()
+            self._ja.set()
+        return bool(a)
 
     def icone(self, app):
         if not any(a["id"] == app for a in self.apps):
@@ -1065,6 +1141,7 @@ class Roku:
         self._ja.set()
 
     def tentar(self):
+        self._varrer = True
         self.situacao = "conectando"
         self._ja.set()
 
@@ -1137,6 +1214,7 @@ class Roku:
             except Falha:
                 pass
             time.sleep(1.5)
+        self._busca = None                      # se nao apareceu, pode ter mudado de endereco
         self._ja.set()
 
     def estado(self):
@@ -1974,6 +2052,7 @@ class Emissores:
     def __init__(self, cfg):
         self.cfg = cfg
         self.erro = {}              # aparelho -> ultimo problema
+        self._varreu = 0
 
     @staticmethod
     def _pedir(ip, rota, corpo=None, token="", espera=9):
@@ -2012,8 +2091,7 @@ class Emissores:
             alvos = ["%s.%d" % (ip.rsplit(".", 1)[0], i) for i in range(1, 255)]
         else:
             return []
-        with ThreadPoolExecutor(64) as grupo:
-            return [a for a in grupo.map(self._testar, alvos) if a]
+        return varrer(self._testar, alvos)
 
     def conectar(self, codigo, ip=""):
         codigo = re.sub(r"\D", "", codigo)
@@ -2056,7 +2134,11 @@ class Emissores:
                 self._pedir(em["ip"], "enviar", corpo, em["token"])
             except ConnectionError:
                 # O roteador pode ter dado outro endereco ao celular.
-                novo = next((a for a in self.procurar() if a["uid"] == em["uid"] and a["ip"] != em["ip"]), None)
+                # Procura no maximo uma vez por minuto, e nao a cada toque.
+                achados = []
+                if time.time() - self._varreu > 60:
+                    achados, self._varreu = self.procurar(), time.time()
+                novo = next((a for a in achados if a["uid"] == em["uid"] and a["ip"] != em["ip"]), None)
                 if not novo:
                     raise Falha("O celular com infravermelho não respondeu. Veja se ele está ligado, "
                                 "no mesmo Wi-Fi e com o Termux aberto.")
@@ -2478,6 +2560,7 @@ class Gerente:
         self._ativar()
 
     def estado(self):
+        USO.marcar()
         self._visto = time.time()
         ativo = self.cfg.ativo
         tipo, _, ident = (ativo or "").partition(":")
@@ -2731,6 +2814,9 @@ class Voz:
                 if conta.estado(i).get("ligado"):
                     conta.comandar(i, "ligado", False)
                     feitos.append(d["nome"])
+        fim = time.time() + 4       # a pagina pode ter acabado de abrir
+        while (self.g.cfg.ativo or "").startswith("tv:") and self.g.tv().situacao == "conectando" and time.time() < fim:
+            time.sleep(0.1)
         if (self.g.cfg.ativo or "").startswith("tv:") and self.g.tv().situacao == "conectada":
             self.g.tv().energia()
             feitos.append(self.g._dados(self.g.cfg.ativo)["nome"])
@@ -4039,6 +4125,7 @@ class Pedido(BaseHTTPRequestHandler):
             return self._responder(403, {"erro": "Acesso negado."})
         bruto = self.rfile.read(n)
         g, aviso = self.server.gerente, None
+        USO.marcar()
         try:
             d = json.loads(bruto or b"{}")
             if not isinstance(d, dict):
