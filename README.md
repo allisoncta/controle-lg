@@ -55,3 +55,5 @@ python internet-de-casa.py
 ```
 
 Nas próximas vezes, digite só `internet`. As medições e o acesso ao modem ficam só no celular.
+
+Para ver de fora de casa, deixe um celular antigo em casa, na tomada, com a ferramenta e o Tailscale ligados. Nele, crie uma senha em **Ver de fora de casa** e abra no outro celular o endereço que aparecer. A página só abre no próprio celular e na rede privada do Tailscale.

@@ -5,7 +5,8 @@ Internet de Casa - mede a internet de casa, mostra quem esta na rede e bloqueia 
 
 Roda no Termux (Android) com Python 3.8 ou mais novo, sem instalar mais nada.
 So mede quando o celular esta no Wi-Fi de casa. A pagina so abre neste aparelho
-e as medicoes e o acesso ao modem ficam guardados so nele.
+e as medicoes e o acesso ao modem ficam guardados so nele. Se a pessoa ligar o modo vigia, a pagina
+abre tambem na rede privada do Tailscale, com senha. Nunca abre para o Wi-Fi nem para a internet.
 
 Uso:
   python internet-de-casa.py              abre a ferramenta
@@ -14,11 +15,14 @@ Uso:
 """
 
 import hashlib
+import hmac
 import http.client
+import ipaddress
 import json
 import os
 import random
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -32,7 +36,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "0.4"
+VERSAO = "0.5"
 PORTA = int(os.environ.get("INTERNET_PORTA", "8770"))
 PASTA = os.path.expanduser(os.environ.get("INTERNET_PASTA", "~/.internet-de-casa"))
 MODEM = "192.168.0.1"
@@ -58,6 +62,8 @@ SAIDA_CURTA = 2 * 3600   # sair do Wi-Fi por menos que isso pode ter sido queda 
 LISTAR_ABERTA = 30       # segundos entre consultas ao modem com a pagina aberta
 LISTAR_FECHADA = 600     # o painel do modem e fraco: consultar pouco para nao atrapalhar
 ESPERA_TRAVADO = (60, 180, 600)  # quando ele nao responde, espera cada vez mais
+LISTAR_VIGIA = 1800      # celular que fica em casa: mais espacado ainda
+TESTE_VIGIA = 86400      # e um teste de velocidade por dia
 NOVO_POR = 7 * 86400     # tempo em que um aparelho desconhecido leva o aviso "Novo"
 
 
@@ -67,15 +73,28 @@ class Falha(Exception):
 
 # ---------------------------------------------------------------- rede
 
-def ip_wifi():
-    """Endereco do celular no Wi-Fi, ou None. Vale mesmo se o Android estiver usando o 4G/5G."""
+def ip_de(interface):
     try:
         import fcntl
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            r = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", INTERFACE.encode()))
+            r = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", interface.encode()))
         return socket.inet_ntoa(r[20:24])
     except (ImportError, OSError):
         return None
+
+
+def ip_wifi():
+    """Endereco do celular no Wi-Fi, ou None. Vale mesmo se o Android estiver usando o 4G/5G."""
+    return ip_de(INTERFACE)
+
+
+def ip_privado():
+    """Endereco na rede privada do Tailscale, ou None. So olha o tunel: o 4G tambem usa a faixa 100.64."""
+    for n in range(5):
+        ip = ip_de("tun%d" % n)
+        if ip and ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10"):
+            return ip
+    return None
 
 
 def ip_em_uso():
@@ -243,6 +262,11 @@ class Medidor:
         # O programa pode ter sido fechado no meio de uma queda.
         self.h.rodar("UPDATE quedas SET fim=-visto WHERE fim IS NULL")
 
+    @property
+    def vigia(self):
+        """Este celular fica em casa e pode ser visto de fora."""
+        return bool(self.h.ajuste("vigia"))
+
     def rodar(self):
         proxima_limpeza = 0
         while True:
@@ -253,7 +277,7 @@ class Medidor:
                 self.passo()
             except Exception as e:  # o medidor nunca pode parar
                 print("Falha ao medir:", e)
-            time.sleep(INTERVALO_FORA if self.situacao in ("fora", "outra") else INTERVALO)
+            time.sleep(INTERVALO_FORA if self.situacao in ("fora", "outra") and not self.vigia else INTERVALO)
 
     def passo(self):
         if self.testando:
@@ -279,7 +303,7 @@ class Medidor:
             self.outra_casa = bool(casa and identidade and identidade != casa)
             self.conferida = wifi
             if not self.outra_casa:
-                if self.saiu and agora - self.saiu < SAIDA_CURTA:
+                if self.saiu and (self.vigia or agora - self.saiu < SAIDA_CURTA):
                     self.h.rodar("INSERT INTO quedas(inicio,visto,fim,causa) VALUES(?,?,?,'saida')",
                                  self.saiu, agora, agora)
                 self.saiu = 0
@@ -289,7 +313,8 @@ class Medidor:
             return
         # Quando o Wi-Fi fica sem internet, o Android passa sozinho para o 4G/5G.
         # Nesse caso a resposta viria pela rede do celular e esconderia a queda.
-        pelo_wifi = ip_em_uso() == wifi
+        em_uso = ip_em_uso()
+        pelo_wifi = em_uso == wifi or bool(em_uso) and em_uso == ip_privado()
         internet = None
         if pelo_wifi:
             for alvo in ALVOS:
@@ -306,6 +331,8 @@ class Medidor:
         if minuto != self.minuto:
             self._fechar_minuto()
             self.minuto = minuto
+            if self.situacao == "casa" and self.vigia:
+                self._chegou(agora)
         self.amostras.append(internet)
         if internet is None:
             self.falhas.append(agora)
@@ -342,7 +369,7 @@ class Medidor:
 
     def _chegou(self, agora):
         ultimo = self.h.rodar("SELECT max(t) FROM velocidade")[0][0] or 0
-        if self.h.ajuste("automatico", True) and agora - ultimo > ENTRE_TESTES:
+        if self.h.ajuste("automatico", True) and agora - ultimo > (TESTE_VIGIA if self.vigia else ENTRE_TESTES):
             self.testar(sozinho=True)
 
     def testar(self, sozinho=False):
@@ -382,7 +409,7 @@ class Medidor:
         return {
             "versao": VERSAO, "agora": agora, "situacao": self.situacao, "oscila": oscila,
             "testando": self.testando, "erro_teste": self.erro_teste,
-            "automatico": self.h.ajuste("automatico", True),
+            "automatico": self.h.ajuste("automatico", True), "vigia": self.vigia,
             "minutos": [[m[0], m[1], m[4]] for m in minutos],
             "medidos7": self.h.rodar("SELECT count(*) FROM minutos WHERE t>?", agora - 7 * 86400)[0][0],
             "quedas": [{"inicio": q[0], "visto": q[1], "fim": q[2], "causa": q[3]} for q in self.h.rodar(
@@ -675,7 +702,7 @@ class Modem:
             if not alvo:
                 raise Falha("Esse aparelho não está mais na lista do modem.")
             if sim and alvo["eu"]:
-                raise Falha("Este é o seu celular. Não bloqueei.")
+                raise Falha(self._sou_eu())
             uids = self.filtro.get(mac, [])
             if sim and not uids:
                 r = self.pedir([{"method": "addChild", "xpath": self.FILTRO,
@@ -693,6 +720,10 @@ class Modem:
                 motivo = next((e for e, _ in r if e), "")
                 raise Falha("O modem não aceitou %s. %s" % (
                     "bloquear" if sim else "liberar", ("Motivo: " + motivo) if motivo else "Nada mudou."))
+
+    def _sou_eu(self):
+        return "Este é o celular que vigia a internet. Não bloqueei." if self.h.ajuste("vigia") \
+            else "Este é o seu celular. Não bloqueei."
 
     # --- bloqueio por horario, na funcao "Tempo de acesso" do modem
 
@@ -850,7 +881,7 @@ class Modem:
                 return
             if quando:
                 if alvo["eu"]:
-                    raise Falha("Este é o seu celular. Não bloqueei.")
+                    raise Falha(self._sou_eu())
                 if not _sim(self.controle.get("Enable", True)):
                     raise Falha("O controle dos pais está desligado no modem. Ligue na página dele e tente de novo.")
                 if por_tempo and self.relogio:
@@ -891,7 +922,11 @@ class Modem:
             except Exception as e:  # a lista nunca pode derrubar o resto
                 self.erro = "Não consegui ler a lista do modem."
                 print("Falha ao listar:", e)
-        return LISTAR_ABERTA if aberta else LISTAR_FECHADA
+        elif self.travou and not medidor.em_casa():
+            # Longe do modem nao da para saber se ele voltou: fecha sem inventar o fim.
+            self.h.rodar("UPDATE quedas SET fim=-visto WHERE id=?", self.travou)
+            self.falhas, self.travou, self.erro = 0, None, ""
+        return LISTAR_ABERTA if aberta else LISTAR_VIGIA if medidor.vigia else LISTAR_FECHADA
 
     def _nao_respondeu(self, com_internet):
         """Anota quando a internet funciona mas o painel do modem nao responde: serve de prova para a Claro."""
@@ -938,6 +973,90 @@ class Modem:
         return {"entrou": bool(acesso and not acesso.get("recusado")), "usuario": (acesso or {}).get("usuario", ""),
                 "erro": self.erro, "lista": lista, "tem_horario": self.controle is not None, "relogio": self.relogio,
                 "desde": self.h.ajuste("modem_desde")}
+
+
+# ---------------------------------------------------------------- ver de fora de casa
+
+class Porteiro:
+    """Abre a pagina so na rede privada (Tailscale) e so para quem tem a senha."""
+
+    ERROS, CASTIGO = 5, 300
+
+    def __init__(self, historico):
+        self.h = historico
+        self.trava = threading.Lock()
+        self.erros, self.preso_ate = 0, 0
+        self.servidor, self.endereco = None, ""
+        self.mexeu = threading.Event()
+
+    @staticmethod
+    def _chave(senha, sal):
+        return hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), bytes.fromhex(sal), 200000).hex()
+
+    def ligar(self, senha):
+        senha = str(senha)
+        if len(senha) < 8:
+            raise Falha("Crie uma senha com pelo menos 8 letras ou números.")
+        sal = secrets.token_hex(16)
+        self.h.ajustar("entradas", [])
+        self.h.ajustar("vigia", {"sal": sal, "chave": self._chave(senha, sal)})  # a senha em si nao e guardada
+        self.mexeu.set()
+
+    def desligar(self):
+        self.h.ajustar("vigia", None)
+        self.h.ajustar("entradas", [])
+        self.mexeu.set()
+
+    def entrar(self, senha):
+        """Confere a senha e devolve a ficha que fica guardada no navegador."""
+        with self.trava:
+            if time.time() < self.preso_ate:
+                raise Falha("Muitas tentativas. Espere 5 minutos.")
+            v = self.h.ajuste("vigia")
+            if not v or not hmac.compare_digest(self._chave(str(senha)[:200], v["sal"]), v["chave"]):
+                self.erros += 1
+                if self.erros >= self.ERROS:
+                    self.erros, self.preso_ate = 0, time.time() + self.CASTIGO
+                raise Falha("Senha errada.")
+            self.erros = 0
+            ficha = secrets.token_urlsafe(32)
+            self.h.ajustar("entradas", (self.h.ajuste("entradas", []) + [self._marca(ficha)])[-10:])
+            return ficha
+
+    @staticmethod
+    def _marca(ficha):
+        return hashlib.sha256(ficha.encode("utf-8")).hexdigest()
+
+    def conhece(self, ficha):
+        return bool(ficha and self.h.ajuste("vigia") and self._marca(ficha) in self.h.ajuste("entradas", []))
+
+    def passo(self, medidor, modem):
+        """Acompanha o Tailscale: ele pode ligar depois, cair ou trocar de endereco."""
+        ip = ip_privado() if self.h.ajuste("vigia") else None
+        if self.servidor and self.endereco != ip:
+            self.servidor.shutdown()
+            self.servidor.server_close()
+            self.servidor, self.endereco = None, ""
+        if ip and not self.servidor:
+            try:
+                s = ThreadingHTTPServer((ip, PORTA), Pedido)
+            except OSError:
+                return
+            s.daemon_threads, s.medidor, s.modem, s.porteiro, s.remoto = True, medidor, modem, self, True
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.servidor, self.endereco = s, ip
+
+    def rodar(self, medidor, modem):
+        while True:
+            try:
+                self.passo(medidor, modem)
+            except Exception as e:  # a medicao nao pode parar por causa disso
+                print("Falha ao abrir para fora:", e)
+            self.mexeu.wait(15)
+            self.mexeu.clear()
+
+    def estado(self):
+        return "http://%s:%d" % (self.endereco, PORTA) if self.endereco else ""
 
 
 # ---------------------------------------------------------------- atualizacao
@@ -1050,6 +1169,7 @@ button.perigo{background:var(--ruim);color:#1a1b1f}
 .dias button[aria-pressed=true]{background:var(--serie);color:#1a1b1f}.resumo{margin:12px 0}button.salva{background:var(--texto);color:#1a1b1f}
 .tempos{flex:1 0 100%;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:6px 0}.tempos p{grid-column:1/-1}
 .ap .tempos button{min-width:0;padding:0;border-radius:14px;font-size:min(.9375rem,17px)}
+#evig{font-size:1.15rem;font-weight:600;margin-top:4px;overflow-wrap:anywhere;user-select:all}
 .novo{color:var(--meio);font-weight:600}.barrado{color:var(--ruim);font-weight:600}
 .erro{border-left:4px solid var(--ruim);padding:2px 0 2px 10px;margin-top:10px}
 [hidden]{display:none!important}
@@ -1075,12 +1195,19 @@ button.perigo{background:var(--ruim);color:#1a1b1f}
 <section><h2>Velocidade</h2><div id="vel"></div>
 <button class="pri" id="medir">Medir agora</button>
 <details id="dvel"><summary>Medições anteriores</summary><ul id="lvel"></ul></details>
-<label>Medir sozinho quando eu chegar em casa<input type="checkbox" id="auto"></label></section>
+<label><span id="taut"></span><input type="checkbox" id="auto"></label></section>
 <section><div class="topo"><h2>Oscilação</h2><span id="osc"></span></div>
 <p class="fraco">Tempo de resposta, em ms. Quanto mais baixo e reto, melhor.</p>
 <div id="graf"></div><p class="fraco" id="dica"></p>
 <details id="dosc"><summary>Ver em números, por hora</summary><ul id="losc"></ul></details></section>
 <section><h2>Quedas e falhas em 7 dias</h2><p class="fraco" id="cob"></p><ul id="lq"></ul></section>
+<section id="vig"><h2>Ver de fora de casa</h2>
+<form id="fvig"><p class="fraco">Use só no celular que fica sempre em casa, na tomada. Ele mede o dia todo, e você vê esta tela de qualquer lugar pelo Tailscale.</p>
+<label class="campo">Crie uma senha para entrar de fora<input id="svig" type="password" autocomplete="new-password" minlength="8"></label>
+<label>Mostrar a senha<input type="checkbox" id="mvig"></label>
+<button class="pri" id="bvig">Deixar este celular de vigia</button></form>
+<div id="ovig" hidden><p id="pvig"></p><p id="evig"></p><button id="dvig" style="margin-top:12px">Parar de vigiar</button></div>
+<p class="erro" id="xvig" role="alert" hidden></p></section>
 <section><div class="topo"><h2>Atualização</h2><span class="fraco" id="ver"></span></div>
 <p id="pat" class="fraco" role="status">Suas medições, nomes e o acesso ao modem continuam salvos.</p>
 <button id="atu" style="margin-top:12px">Procurar versão nova</button></section>
@@ -1097,8 +1224,8 @@ perguntar:['meio','Falta confirmar o Wi-Fi'],conferindo:['meio','Conferindo uma 
 const CAUSA={operadora:'Internet da Claro',wifi:'Wi-Fi ou modem',saida:'Celular fora do Wi-Fi. Caiu ou você saiu',painel:'Painel do modem travado, com internet'};
 function linha(a,b){const l=el('li');l.append(el('span',a),el('span',b));return l}
 function mostra(){
- $('ver').textContent='Versão '+est.versao;const s=SIT[est.situacao];$('sit').className='sit '+s[0];$('sit').lastChild.textContent=s[1];
- const outra=est.situacao=='outra';$('perguntar').hidden=est.situacao!='perguntar'&&!outra;
+ $('ver').textContent='Versão '+est.versao;const s=SIT[est.situacao];$('sit').className='sit '+s[0];$('sit').lastChild.textContent=est.vigia&&s==SIT.fora?'O celular que vigia está sem o Wi-Fi':s[1];vigia();
+ const outra=est.situacao=='outra';$('perguntar').hidden=est.remoto||est.situacao!='perguntar'&&!outra;
  $('tper').textContent=outra?'O modem mudou?':'Este Wi-Fi é o da sua casa?';
  $('pper').textContent=outra?'Este modem não é o que eu conhecia. Só confirme se você estiver em casa e tiver trocado ou resetado o modem.':'A ferramenta só mede aqui. Em outras redes, ela fica parada.';
  aparelhos();
@@ -1120,7 +1247,7 @@ function mostra(){
  const q=est.quedas;$('cob').textContent=est.medidos7?'Medi '+dura(est.medidos7*60)+' nesses dias. Fora desse tempo, uma queda não aparece aqui.':'As quedas aparecem aqui quando a medição começar.';
  const mo=est.modem.desde;if(mo&&emcasa&&est.modem.entrou)$('cob').textContent+=' O modem está ligado desde '+dia(mo).toLowerCase()+', '+hora(mo)+'.';
  const tudo=[...q,...est.reinicios.map(t=>({inicio:t,re:1}))].sort((a,b)=>b.inicio-a.inicio);
- $('lq').replaceChildren(...tudo.map(x=>{if(x.re)return linha(dia(x.inicio)+', '+hora(x.inicio),'O modem religou');const l=el('li'),a=el('span',dia(x.inicio)+', '+hora(x.inicio));a.append(el('br'),el('span',CAUSA[x.causa],'fraco'));
+ $('lq').replaceChildren(...tudo.map(x=>{if(x.re)return linha(dia(x.inicio)+', '+hora(x.inicio),'O modem religou');const l=el('li'),a=el('span',dia(x.inicio)+', '+hora(x.inicio));a.append(el('br'),el('span',est.vigia&&x.causa=='saida'?'Wi-Fi fora do ar':CAUSA[x.causa],'fraco'));
   l.append(a,el('span',x.fim==null?'agora, há '+dura(est.agora-x.inicio):x.fim<0?'pelo menos '+dura(-x.fim-x.inicio):dura(x.fim-x.inicio)));return l}));
  if(!tudo.length&&est.medidos7)$('lq').append(linha('Nenhuma queda enquanto eu media',''));
 }
@@ -1161,7 +1288,7 @@ function aparelho(a){
  const p=[];const H=a.horario;if(a.bloqueado)d.append(el('span','Bloqueado','barrado'));else if(a.ate)d.append(el('span','Bloqueado até '+(dia(a.ate)=='Hoje'?'':'amanhã, ')+hora(a.ate),'barrado'));else if(H&&H.agora)d.append(el('span','Sem internet agora','barrado'));else if(a.novo)d.append(el('span','Novo','novo'));
  if(a.ativo){p.push(a.por);if(a.sinal&&a.por!='Cabo')p.push('sinal '+a.sinal)}else p.push('desconectado');if(a.nome=='Sem nome')p.push('final '+a.mac.slice(-5));
  d.append((d.firstChild?', ':'')+p.join(', '));n.append(d);if(H)n.append(el('span','Bloqueio: '+H.quando.map(quando).join('; '),'fraco'));l.append(n);
- if(a.eu)l.append(el('span','Este celular','eu'));
+ if(a.eu)l.append(el('span',est.vigia?'Celular que vigia':'Este celular','eu'));
  else{const c=abre==a.mac,faz=(r,x)=>{abre=null;ocupado=a.mac;lista();acao(r,Object.assign({mac:a.mac},x)).then(()=>{ocupado=null;lista()})},
    b=bt(ocupado==a.mac?'Aguarde…':a.bloqueado||a.ate?'Liberar':c?'Fechar':H?'Horário':'Bloquear',()=>{if(a.bloqueado)return faz('bloquear',{sim:false});if(a.ate)return faz('tempo',{minutos:0});abre=c?null:a.mac;lista()});
   b.disabled=!!ocupado;b.setAttribute('aria-label',b.textContent+' '+a.nome);l.append(b);
@@ -1178,12 +1305,18 @@ function lista(){
  $('dfora').hidden=!fo.length;$('sfora').textContent='Já passaram por aqui ('+fo.length+')'}
 function aparelhos(){
  const m=est.modem,casa=['casa','conferindo','queda'].includes(est.situacao),ver=casa&&m.entrou&&m.lista;
- $('fmodem').hidden=!casa||m.entrou;$('lap').hidden=!ver;$('dsobre').hidden=!m.entrou;
+ $('fmodem').hidden=!casa||m.entrou||est.remoto;$('esq').hidden=est.remoto;$('lap').hidden=!ver;$('dsobre').hidden=!m.entrou;
  const e=erroAp||(casa&&m.erro);$('eap').hidden=!e;$('eap').textContent=e||'';
- $('aviso').textContent=!casa?'Aparece quando você estiver no Wi-Fi de casa.':m.entrou&&!m.lista&&!e?'Buscando os aparelhos…':ver?'Toque no nome para mudar.':'';
+ $('aviso').textContent=!casa?est.vigia?'Aparece quando o Wi-Fi de casa voltar.':'Aparece quando você estiver no Wi-Fi de casa.':est.remoto&&!m.entrou?'Para ver os aparelhos, entre no modem pelo celular que fica em casa.':m.entrou&&!m.lista&&!e?'Buscando os aparelhos…':ver?'Toque no nome para mudar.':'';
  const n=(m.lista||[]).filter(a=>a.ativo).length;$('conta').textContent=ver?n+(n==1?' conectado':' conectados'):'';
  $('ent').disabled=entrando;$('ent').textContent=entrando?'Entrando…':'Entrar no modem';
  if(ver){if(!edita&&!prog)lista()}else{edita=prog=null;$('dfora').hidden=true}}
+function vigia(){
+ $('taut').textContent=est.vigia?'Medir a velocidade sozinho uma vez por dia':'Medir sozinho quando eu chegar em casa';
+ $('vig').hidden=est.remoto;$('fvig').hidden=est.vigia;$('ovig').hidden=!est.vigia;
+ $('pvig').textContent=est.endereco?'Ligado. No seu celular, com o Tailscale ligado, abra este endereço no Chrome:':'Falta ligar o Tailscale neste celular. Abra o aplicativo dele e deixe conectado.';$('evig').textContent=est.endereco}
+async function mudaVigia(d){const b=$('bvig');b.disabled=true;$('xvig').hidden=true;const ok=await acao('vigia',d);b.disabled=false;
+ if(ok)$('svig').value='';else{$('xvig').textContent=erroAp;$('xvig').hidden=false;erroAp='';aparelhos()}}
 async function acao(r,d){erroAp='';try{const x=await fetch('/api/'+r,{method:'POST',headers:{'X-Internet':'1'},body:JSON.stringify(d||{})});if(!x.ok)erroAp=(await x.json()).erro}
  catch(e){erroAp='Não deu certo. Tente de novo.'}await busca();return!erroAp}
 function grafico(){
@@ -1209,9 +1342,10 @@ function grafico(){
  for(const e of['pointerdown','pointermove'])c.addEventListener(e,v=>marca(v.clientX-c.getBoundingClientRect().left));
  g.append(c);if(toque!=null)marca(toque);else $('dica').textContent=semnet.some(q=>Math.abs(q.fim??fim)>=ini)?'Faixa vermelha: sem internet. Toque para ver a hora.':'Toque no gráfico para ver a hora.';
 }
-async function busca(){try{est=await(await fetch('/api/estado')).json();mostra()}catch(e){$('sit').className='sit ruim';$('sit').lastChild.textContent='Ferramenta fechada. Abra o Termux e digite: internet'}}
+async function busca(){try{const r=await fetch('/api/estado');if(r.status==401)return location.reload();est=await r.json();mostra()}catch(e){$('sit').className='sit ruim';$('sit').lastChild.textContent=est&&est.remoto?'Sem contato com a sua casa. A internet de lá pode ter caído. Os dados abaixo são da última vez.':'Ferramenta fechada. Abra o Termux e digite: internet'}}
 async function manda(r,d){await fetch('/api/'+r,{method:'POST',headers:{'X-Internet':'1'},body:JSON.stringify(d||{})}).catch(()=>{});busca()}
 $('fmodem').onsubmit=async e=>{e.preventDefault();entrando=true;aparelhos();const ok=await acao('entrar',{usuario:$('usu').value,senha:$('sen').value});entrando=false;if(ok)$('sen').value='';aparelhos()};
+$('fvig').onsubmit=e=>{e.preventDefault();mudaVigia({ligar:true,senha:$('svig').value})};$('dvig').onclick=()=>mudaVigia({ligar:false});$('mvig').onchange=e=>$('svig').type=e.target.checked?'text':'password';
 $('mos').onchange=e=>$('sen').type=e.target.checked?'text':'password';$('esq').onclick=()=>acao('esquecer');
 $('atu').onclick=async()=>{const b=$('atu'),p=$('pat');b.disabled=true;b.textContent='Procurando…';let x=null;
  try{x=await(await fetch('/api/atualizar',{method:'POST',headers:{'X-Internet':'1'},body:'{}'})).json()}catch(e){}
@@ -1223,25 +1357,54 @@ document.addEventListener('visibilitychange',()=>document.hidden||busca());
 </script></body></html>"""
 
 
+PAGINA_SENHA = """<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#1a1b1f"><title>Internet de Casa</title><link rel="icon" href="/icone.svg">
+%s</head><body><h1>Internet de casa</h1><p class="sit"><i></i><span>Você está vendo de fora de casa</span></p>
+<section><form id="f"><label class="campo">Senha que você criou no celular que vigia
+<input id="s" type="password" autocomplete="current-password"></label>
+<label>Mostrar a senha<input type="checkbox" id="m"></label><button class="pri" id="b">Entrar</button>
+<p class="erro" id="e" role="alert" hidden></p></form></section><script>
+const $=i=>document.getElementById(i);$('m').onchange=e=>$('s').type=e.target.checked?'text':'password';
+$('f').onsubmit=async v=>{v.preventDefault();$('b').disabled=true;$('e').hidden=true;let x='Não deu certo. Tente de novo.';
+ try{const r=await fetch('/api/abrir',{method:'POST',headers:{'X-Internet':'1'},body:JSON.stringify({senha:$('s').value})});if(r.ok)return location.reload();x=(await r.json()).erro}catch(e){}
+ $('e').textContent=x;$('e').hidden=false;$('b').disabled=false}
+</script></body></html>""" % PAGINA[PAGINA.index("<style>"):PAGINA.index("</head>")]
+
+
 class Pedido(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    SO_EM_CASA = ("/api/casa", "/api/entrar", "/api/esquecer", "/api/vigia", "/api/sair")
 
     def log_message(self, *a):
         pass
 
-    def _responder(self, codigo, corpo, tipo="application/json; charset=utf-8"):
+    def _responder(self, codigo, corpo, tipo="application/json; charset=utf-8", ficha=None):
         dados = corpo.encode("utf-8") if isinstance(corpo, str) else json.dumps(corpo).encode()
         self.send_response(codigo)
         for k, v in (("Content-Type", tipo), ("Content-Length", str(len(dados))),
                      ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY")):
             self.send_header(k, v)
+        if ficha:
+            self.send_header("Set-Cookie", "vigia=%s; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict" % ficha)
         self.end_headers()
         self.wfile.write(dados)
 
     def _daqui(self):
         """So aceita a propria pagina, para nenhum site mandar comandos."""
-        porta = self.server.server_address[1]
-        return self.headers.get("Host") in ("127.0.0.1:%d" % porta, "localhost:%d" % porta)
+        ip, porta = self.server.server_address[:2]
+        nomes = (ip,) if self._remoto() else ("127.0.0.1", "localhost")
+        return self.headers.get("Host") in ["%s:%d" % (n, porta) for n in nomes]
+
+    def _remoto(self):
+        return getattr(self.server, "remoto", False)
+
+    def _pode(self):
+        """De fora, so com a ficha que a senha libera."""
+        if not self._remoto():
+            return True
+        m = re.search(r"(?:^|;\s*)vigia=([\w-]+)", self.headers.get("Cookie") or "")
+        return self.server.porteiro.conhece(m and m.group(1))
 
     def do_GET(self):
         if not self._daqui():
@@ -1249,10 +1412,15 @@ class Pedido(BaseHTTPRequestHandler):
         paginas = {"/": (PAGINA, "text/html; charset=utf-8"), "/icone.svg": (ICONE, "image/svg+xml"),
                    "/manifesto.json": (WEBMANIFESTO, "application/manifest+json")}
         rota = self.path.split("?")[0]
-        if rota in paginas:
+        if rota == "/" and not self._pode():
+            self._responder(200, PAGINA_SENHA, "text/html; charset=utf-8")
+        elif rota in paginas:
             self._responder(200, *paginas[rota])
+        elif not self._pode():
+            self._responder(401, {"erro": "Digite a senha."})
         elif rota == "/api/estado":
-            self._responder(200, dict(self.server.medidor.estado(), modem=self.server.modem.estado()))
+            self._responder(200, dict(self.server.medidor.estado(), modem=self.server.modem.estado(),
+                                      remoto=self._remoto(), endereco=self.server.porteiro.estado()))
         else:
             self._responder(404, {"erro": "Não encontrado."})
 
@@ -1268,18 +1436,34 @@ class Pedido(BaseHTTPRequestHandler):
             d = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
             return self._responder(400, {"erro": "Pedido inválido."})
-        m = self.server.medidor
-        if self.path == "/api/medir":
+        m, porteiro = self.server.medidor, self.server.porteiro
+        d = d if isinstance(d, dict) else {}
+        if self._remoto():
+            if self.path == "/api/abrir":
+                try:
+                    return self._responder(200, {}, ficha=porteiro.entrar(d.get("senha", "")))
+                except Falha as e:
+                    return self._responder(409, {"erro": str(e)})
+            if not self._pode():
+                return self._responder(401, {"erro": "Digite a senha."})
+            if self.path in self.SO_EM_CASA:
+                return self._responder(409, {"erro": "Isso só dá para fazer no celular que fica em casa."})
+        if self.path == "/api/vigia":
+            try:
+                porteiro.ligar(d.get("senha", "")) if d.get("ligar") is True else porteiro.desligar()
+            except Falha as e:
+                return self._responder(409, {"erro": str(e)})
+        elif self.path == "/api/medir":
             if not m.em_casa():
                 return self._responder(409, {"erro": "Só mede no Wi-Fi de casa."})
             m.testar()
         elif self.path == "/api/casa":
             m.e_minha_casa()
-        elif self.path == "/api/automatico" and isinstance(d, dict):
+        elif self.path == "/api/automatico":
             m.h.ajustar("automatico", bool(d.get("ligado")))
         elif self.path in ("/api/entrar", "/api/bloquear", "/api/horario", "/api/tempo", "/api/nome", "/api/esquecer"):
             try:
-                self._modem(self.server.modem, m, d if isinstance(d, dict) else {})
+                self._modem(self.server.modem, m, d)
             except Falha as e:
                 return self._responder(409, {"erro": str(e)})
         elif self.path == "/api/atualizar":
@@ -1365,6 +1549,8 @@ def main():
     servidor.daemon_threads = True
     servidor.medidor = Medidor(Historico())
     servidor.modem = Modem(servidor.medidor.h)
+    servidor.porteiro = Porteiro(servidor.medidor.h)
+    threading.Thread(target=servidor.porteiro.rodar, args=(servidor.medidor, servidor.modem), daemon=True).start()
     threading.Thread(target=servidor.medidor.rodar, daemon=True).start()
     threading.Thread(target=servidor.modem.rodar, args=(servidor.medidor,), daemon=True).start()
     print("\n  Internet de Casa aberta em  %s\n  Deixe o Termux aberto para continuar medindo.\n" % url)
