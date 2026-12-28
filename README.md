@@ -13,7 +13,7 @@ curl -fL -o controle-lg.py https://raw.githubusercontent.com/allisoncta/controle
 python controle-lg.py
 ```
 
-Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atualizar o controle** nos ajustes.
+Nas próximas vezes, digite só `controle`. Para atualizar, use o botão **Atualizar o controle** nos ajustes. Se a ferramenta Internet de Casa estiver no mesmo celular, ela abre junto. O botão **Fechar tudo**, nos ajustes, fecha as duas.
 
 ## Lâmpada por infravermelho
 

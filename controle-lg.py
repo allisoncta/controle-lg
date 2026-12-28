@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.20"
+VERSAO = "1.21"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -55,6 +55,7 @@ PORTA_ROKU = int(os.environ.get("CONTROLE_ROKU", "8060"))
 PORTA_EMISSOR = int(os.environ.get("CONTROLE_EMISSOR", "8767"))
 ARQ_EMISSOR = os.path.join(PASTA, "emissor.json")
 NO_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
+PORTA_INTERNET = int(os.environ.get("INTERNET_PORTA", "8770"))
 
 BOTOES = set(
     "LEFT RIGHT UP DOWN ENTER BACK EXIT HOME MENU INFO GUIDE LIST DASH MUTE "
@@ -2496,6 +2497,7 @@ class Gerente:
                    "total": len(CODIGOS_LUZ)} if tipo == "ir" else None,
             "lg": bool(self.cfg.lg.get("token")), "hs": bool(self.cfg.hs.get("token")),
             "ajustes": self.cfg.ajustes,
+            "internet": PORTA_INTERNET if arquivo_internet() else 0,
         }
 
 
@@ -3280,7 +3282,7 @@ input[type=text],input[type=password],select{width:100%;min-height:54px;border-r
 p{margin:0}.dica{color:var(--txt2);font-size:15px}
 a{color:#a9caff}
 ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
-.pri{background:var(--cor);color:#17191c;font-weight:600}.pri:active{background:var(--cor);filter:brightness(.85)}
+.pri{background:var(--cor);color:#17191c;font-weight:600}.certeza{background:#ff6157;color:#17191c;font-weight:600}.pri:active{background:var(--cor);filter:brightness(.85)}
 .chave{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;padding:8px 16px;min-height:54px}
 .chave::after{content:"";width:46px;height:28px;border-radius:14px;flex:none;background:radial-gradient(circle at 14px 50%,var(--txt2) 9.5px,transparent 10px) var(--poco);box-shadow:inset 0 0 0 1px var(--linha)}
 .chave[aria-pressed=true]::after{background:radial-gradient(circle at 32px 50%,#17191c 9.5px,transparent 10px) var(--cor);box-shadow:none}
@@ -3580,6 +3582,8 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
 <h2>Atualização</h2><p class="dica" id="pVer"></p><button id="atualiza" class="pri">Atualizar o controle</button>
 <button id="arqB">Atualizar com um arquivo</button><input type="file" id="arq" hidden>
+<div id="netB" class="lista" hidden><h2>Internet de Casa</h2><button id="abreNet">Abrir a Internet de Casa</button></div>
+<h2>Fechar</h2><button id="fecha">Fechar tudo</button><p class="dica" id="pFecha"></p>
 </section>
 </main>
 
@@ -3721,6 +3725,10 @@ $('cGrande').onclick=()=>ajusta({grande:!est.ajustes.grande});$('cVibrar').oncli
 for(const[k,h,n]of[['areia','#f3f1ec','Areia'],['azul','#8ab8ff','Azul'],['verde','#7fd6a8','Verde'],['laranja','#ffb27a','Laranja'],['rosa','#ff9fc0','Rosa']]){const b=document.createElement('button');b.style.background=h;b.dataset.cor=k;b.setAttribute('aria-label','Cor '+n);b.onclick=()=>ajusta({cor:k});$('cores').append(b)}
 $('atualiza').onclick=async()=>{$('atualiza').disabled=true;await manda('atualizar');$('atualiza').disabled=false};
 $('arqB').onclick=()=>$('arq').click();
+$('abreNet').onclick=async()=>{$('abreNet').disabled=true;const ok=await manda('internet');$('abreNet').disabled=false;if(ok)location.href='http://127.0.0.1:'+est.internet+'/'};
+let tFe,fechei=false;const naoFecha=()=>{clearTimeout(tFe);tFe=0;$('fecha').textContent='Fechar tudo';$('fecha').classList.remove('certeza')};
+$('fecha').onclick=async()=>{if(!tFe){$('fecha').textContent='Toque de novo para fechar';$('fecha').classList.add('certeza');tFe=setTimeout(naoFecha,5000);return}
+  naoFecha();fechei=await manda('fechar_tudo');if(fechei)setTimeout(le,1200)};
 $('arq').onchange=async()=>{const f=$('arq').files[0];$('arq').value='';if(f)await manda('atualizar_arquivo',{codigo:await f.text()})};
 
 const FAV=[/netflix/i,/globoplay/i,/youtube$/i,/prime video/i,/disney/i,/^(hbo )?max$/i,/spotify/i];
@@ -3753,7 +3761,8 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
   $('mudo').setAttribute('aria-pressed',!!t.mudo);$$('.mudoB').forEach(b=>b.setAttribute('aria-pressed',!!t.mudo))}
 function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
   $('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
-  $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.'}
+  $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.';
+  $('netB').hidden=!est.internet;$('pFecha').textContent=(est.internet?'Fecha o Controle de Casa e a Internet de Casa neste celular.':'Fecha o Controle de Casa neste celular.')+(est.hs?' Horários marcados no ar Hisense não funcionam com tudo fechado.':'')}
 function pintaLista(){
   if(mudou('disp',[est.aparelhos,est.ativo,est.casa])){const por=(x,y)=>(!x)-(!y)||x.localeCompare(y,'pt-BR'),casas=[...new Set(est.aparelhos.map(d=>d.casa))].sort(por);
     $('lCasas').hidden=casas.length<2;
@@ -3916,8 +3925,8 @@ function pinta(){if(!est||parado)return;
   mostra(v);$('nav').hidden=s!=='conectada'||!!folha;if(remNaTela()!==era)topo();
   $$('nav button').forEach(b=>b.dataset.aba===(REMS.includes(v)?'controle':v)?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
-    est=n;if(parado){parado=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
-  catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent='O programa parou';$('cP').textContent='Abra o Termux, digite controle e toque em Enter.';
+    est=n;if(parado){parado=fechei=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
+  catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent=fechei?'Tudo fechado':'O programa parou';$('cP').textContent=(fechei?'Para usar de novo, abra':'Abra')+' o Termux, digite controle e toque em Enter.';
     $('nav').hidden=$('energia').hidden=$('modelo').hidden=$('mic').hidden=$('engrenagem').hidden=$('cTentar').hidden=true;$('v-espera').querySelector('[data-ir]').hidden=true;mostra('espera')}}
 let tm;(async function laco(){clearTimeout(tm);if(!document.hidden)await le();tm=setTimeout(laco,1000)})();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)le()});
@@ -3958,6 +3967,7 @@ def texto_de(d, chave):
 class Servidor(ThreadingHTTPServer):
     daemon_threads = True
     gerente = None
+    fechando_tudo = False
 
     def handle_error(self, request, client_address):
         # A pagina fechou no meio de uma resposta: nada a fazer.
@@ -4109,6 +4119,13 @@ class Pedido(BaseHTTPRequestHandler):
                 aviso, trocou = aplicar_atualizacao(codigo)
                 if trocou:
                     threading.Thread(target=reiniciar, daemon=True).start()
+            elif c == "internet":
+                if not abrir_internet() or not esperar(internet_aberta, 8):
+                    raise Falha("Não consegui abrir a Internet de Casa.")
+            elif c == "fechar_tudo":
+                fechar_internet()
+                self.server.fechando_tudo = True
+                threading.Timer(0.5, self.server.shutdown).start()
             elif c == "sair":
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
             else:
@@ -4161,6 +4178,54 @@ def abrir_pagina(url):
         webbrowser.open(url)
 
 
+def arquivo_internet():
+    """Onde esta a ferramenta Internet de Casa neste celular, ou None."""
+    lugares = [os.path.expanduser(os.environ.get("CONTROLE_INTERNET", "~/internet-de-casa.py"))]
+    if NO_TERMUX:
+        # O comando 'internet' guarda o lugar certo, se o arquivo estiver em outra pasta.
+        try:
+            with open(os.path.join(os.environ["PREFIX"], "bin", "internet")) as f:
+                lugares = re.findall(r'"(/[^"]+\.py)"', f.read()) + lugares
+        except OSError:
+            pass
+    return next((a for a in lugares if os.path.isfile(a)), None)
+
+
+def internet_aberta():
+    try:
+        socket.create_connection(("127.0.0.1", PORTA_INTERNET), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def esperar(condicao, segundos):
+    fim = time.time() + segundos
+    while not condicao():
+        if time.time() > fim:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def abrir_internet():
+    """Liga a Internet de Casa junto, se ela existir e ainda estiver fechada."""
+    arquivo = arquivo_internet()
+    if not arquivo:
+        return False
+    if not internet_aberta():
+        rodar_comando(sys.executable, arquivo, "--sem-abrir")
+    return True
+
+
+def fechar_internet():
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            "http://127.0.0.1:%d/api/sair" % PORTA_INTERNET, b"{}", {"X-Internet": "1"}), timeout=3).close()
+    except (OSError, ValueError):
+        pass
+
+
 def ja_aberto(url):
     """True se este programa ja esta rodando. Fecha uma versao diferente."""
     try:
@@ -4205,6 +4270,7 @@ def main():
             pass
     elif "--emissor" in args or os.path.exists(ARQ_EMISSOR):
         return ser_emissor()
+    internet = abrir_internet()
     if ja_aberto(url):
         print("O controle ja esta aberto em " + url)
         return abrir_pagina(url)
@@ -4217,8 +4283,10 @@ def main():
     except Falha as e:
         sys.exit(str(e))
     print("\n  Controle de Casa aberto em  %s\n" % url)
-    print("  Deixe esta janela aberta enquanto usa o controle.")
-    print("  Para fechar: Ctrl+C")
+    if internet:
+        print("  Internet de Casa aberta em  http://127.0.0.1:%d/\n" % PORTA_INTERNET)
+    print("  Deixe esta janela aberta enquanto usa.")
+    print("  Para fechar: Ajustes > Fechar tudo")
     if comando:
         print("  Da proxima vez, digite so:  controle\n")
     if NO_TERMUX:
@@ -4228,9 +4296,15 @@ def main():
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
-        print("\n  Controle fechado.")
+        servidor.fechando_tudo = True
+        fechar_internet()
     finally:
-        if NO_TERMUX:
+        servidor.server_close()
+        if servidor.fechando_tudo:
+            print("\n  Tudo fechado. Para abrir de novo, digite:  controle\n")
+            esperar(lambda: not internet_aberta(), 5)
+        # O celular so pode voltar a dormir se a Internet de Casa tambem fechou.
+        if NO_TERMUX and not internet_aberta():
             rodar_comando("termux-wake-unlock")
 
 
