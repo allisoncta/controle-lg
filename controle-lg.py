@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.22"
+VERSAO = "1.23"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -3260,6 +3260,9 @@ header{display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area
 #troca{flex:1;min-width:0;background:none;text-align:left;padding:4px 8px 4px 0;border-radius:10px;min-height:52px}
 #troca b{font-size:17px;font-weight:600;display:flex;align-items:center;gap:4px}
 #troca b span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* nome que nao cabe: letra menor e ate duas linhas, sem aumentar o topo */
+#troca.longo{padding:0}#troca.longo b{font-size:15px;line-height:1.1;gap:2px}#troca.longo b svg{flex:none}
+#troca.longo b span{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}#troca.longo #sit{line-height:18px}
 #troca svg{width:20px;height:20px}
 #sit{font-size:14px;color:var(--txt2);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #sit::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--txt2);margin-right:7px}
@@ -3390,10 +3393,10 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 .bolas button{width:52px;height:52px;min-height:0;border-radius:50%;padding:0;border:4px solid var(--fundo)}
 .bolas button[aria-pressed=true]{box-shadow:0 0 0 3px var(--txt)}
 .graus{display:flex;align-items:center;justify-content:space-between;padding:6px 0 2px}
-.graus button{width:76px;height:76px;border-radius:50%;padding:0;display:grid;place-items:center}
+.graus button{flex:none;width:76px;height:76px;border-radius:50%;padding:0;display:grid;place-items:center}
 .graus button svg{width:32px;height:32px}
 .graus div{text-align:center}
-#alvo{font-size:84px;line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+#alvo{font-size:84px;line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.03em}#alvo.meio-grau{font-size:62px;line-height:84px}
 select{color:var(--txt);font-family:inherit;color-scheme:dark}
 #fHora{align-items:center}#fHora select{flex:1;min-width:0;padding:0 10px;font-size:20px}#fHora button{flex:1.3;min-height:54px}
 #fHora input,#fV input{flex:1;min-width:0}#fHora button,#fV button{flex:none;padding:0 22px}
@@ -3906,7 +3909,7 @@ $('arMenos').onclick=()=>gira(-1);$('arMais').onclick=()=>gira(1);
 function chips(el,vals,nomes,atual,acao){if(mudou(el,[vals,atual]))$(el).replaceChildren(...vals.map(v=>{const b=document.createElement('button');b.textContent=nomes[v]||v.toLowerCase().replace(/_/g,' ');b.setAttribute('aria-pressed',v===atual);b.onclick=()=>{vibra();ar(acao,v)};return b}))}
 function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   $('v-ar').classList.toggle('fraco',!a.ligado);
-  const t=alvoLocal??a.alvo;$('alvo').textContent=t==null?'–':g(t);
+  const t=alvoLocal??a.alvo;$('alvo').textContent=t==null?'–':g(t);$('alvo').classList.toggle('meio-grau',a.passo%1!==0||t%1!==0);
   $('amb').textContent=a.ambiente==null?'':'Ambiente '+g(a.ambiente);
   $('arMenos').disabled=$('arMais').disabled=a.ligado&&!a.muda_alvo;
   $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
@@ -3998,7 +4001,7 @@ function pinta(){if(!est||parado)return;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
   $('nome').textContent=d?d.nome:'Controle de Casa';
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
-  $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Desligada ou fora da rede'}[s]||'Nenhum aparelho');
+  $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Sem conexão'}[s]||'Nenhum aparelho');
   $('energia').hidden=!((s==='conectada'||s==='desligada')&&est.tv.energia!==false||arOk);if(!est.tv)$('alerta').hidden=true;$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
   pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk){pintaAr();pintaRem()}if(luz)pintaLuz();
   let v=folha;
@@ -4010,6 +4013,8 @@ function pinta(){if(!est||parado)return;
   const org=original(),era=remNaTela();if(org&&v==='numeros')v=aba='controle';if(org&&(v==='controle'||v==='ar'))v=org;
   const tem=!!d&&d.modelo!=null&&(v==='controle'||v==='ar'||REMS.includes(v));$('modelo').hidden=!tem;
   if(tem&&mudou('modelo',[org,est.tipo])){$('modelo').querySelector('use').setAttribute('href',org?'#i-roda':'#i-teclas');$('modelo').setAttribute('aria-label',org?'Trocar para o controle simples':'Trocar para o controle igual ao '+(est.tipo==='ar'?'do ar':'da TV'))}
+  if(mudou('largura',[$('nome').textContent,$('troca').offsetWidth,document.body.className])){const c=$('troca').classList;c.remove('longo');c.toggle('longo',$('nome').scrollWidth>$('nome').clientWidth)}
+  if($('troca').classList.contains('longo'))$('nome').textContent=$('nome').textContent.replace(/^Ar[- ]condicionado (?=\S)/i,'Ar ');
   /* o comodo so aparece se couber e se o nome ja nao disser */
   if(d&&d.comodo&&!ini){const so=$('sit').textContent;if(!d.nome.toLowerCase().includes(d.comodo.toLowerCase())){$('sit').textContent=d.comodo+' · '+so;if($('sit').scrollWidth>$('sit').clientWidth)$('sit').textContent=so}}
   $('nav').querySelector('[data-aba=numeros]').hidden=!!org;$('nav').classList.toggle('tres',!!org);

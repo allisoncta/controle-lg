@@ -66,12 +66,16 @@ const CONTROLE = [
   ['tv-alerta', com('tv:a', { ...tvLG, alerta: 'Para ligar pelo celular, ative na TV: Configurações, Geral, Dispositivos, Ligar pelo celular.' }), aba('controle')],
   ['tv-desligada', com('tv:a', { ...tvLG, situacao: 'desligada' }), aba('controle')],
   ['tv-recusada', com('tv:a', { ...tvLG, situacao: 'negado', motivo: 'too many pairing requests' }), aba('controle')],
+  ['tv-autorizar', com('tv:a', { ...tvLG, situacao: 'autorizar' }), aba('controle')],
+  ['tv-conectando', com('tv:a', { ...tvLG, situacao: 'conectando' }), aba('controle')],
+  ['roku-desligado', com('tv:r', { ...roku, situacao: 'desligada' }), aba('controle')],
   ['roku', com('tv:r', roku), aba('controle')],
   ['roku-original', com('tv:r', rokuTV, 'original'), aba('controle')],
   ['ar-lg', com('ar:l', arLG), aba('controle')],
   ['ar-lg-original', com('ar:l', arLG, 'original'), aba('controle')],
   ['ar-hisense', com('ar:h', arHS), aba('controle')],
   ['ar-hisense-original', com('ar:h', arHS, 'original'), aba('controle')],
+  ['ar-lg-desligado', com('ar:l', { ...arLG, ligado: false }), aba('controle')],
   ['ar-erro', com('ar:h', { ...arHS, erro: 'O ar está sem Wi-Fi ou fora da tomada.' }), aba('controle')],
   ['lampada', com('ir:z', { erro: null, codigos: 0, total: 4 }), aba('controle')],
   ['adicionar', TV, folha('adicionar')],
@@ -127,6 +131,7 @@ async function conferir() {
     const r = e.getBoundingClientRect(), c = getComputedStyle(e);
     if (!r.width || !r.height) continue;
     if ((r.left < -1 || r.right > W + 1) && !passaDeLado(e)) achados.add(`FORA DA TELA: ${quem(e)} vai de ${Math.round(r.left)} a ${Math.round(r.right)}, a tela tem ${W}`);
+    if (e.matches('button') && c.borderRadius === '50%' && c.backgroundColor !== 'rgba(0, 0, 0, 0)' && Math.abs(e.offsetWidth - e.offsetHeight) > 2) achados.add(`BOTÃO REDONDO ESPREMIDO: ${quem(e)} tem ${e.offsetWidth} por ${e.offsetHeight}`);
     const temTexto = [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim());
     if (!(temTexto || e.matches('button')) || c.display === 'inline' || e.matches('select')) continue;
     if (e.scrollWidth > e.clientWidth + 1 && !/auto|scroll/.test(c.overflowX)) achados.add(`${c.textOverflow === 'ellipsis' ? 'TEXTO COM RETICÊNCIAS' : 'TEXTO CORTADO OU VAZANDO NA LARGURA'}: ${quem(e)} precisa de ${e.scrollWidth}, tem ${e.clientWidth}`);
