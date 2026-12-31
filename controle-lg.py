@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Controle de Casa - controle remoto para TVs LG (webOS), Roku, ar-condicionado LG (ThinQ) e
-Hisense (ConnectLife) e lampada por infravermelho.
+Controle de Casa - controle remoto para TVs LG (webOS), Samsung (Tizen) e Roku, ar-condicionado
+LG (ThinQ) e Hisense (ConnectLife) e lampada por infravermelho.
 
 Roda no Termux (Android) ou em qualquer computador com Python 3.8 ou mais novo.
 Nao precisa instalar mais nada. A pagina do controle so abre neste aparelho.
@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.23"
+VERSAO = "1.24"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -52,6 +52,8 @@ ARQ_CONFIG = os.path.join(PASTA, "config.json")
 PORTA_WSS = int(os.environ.get("CONTROLE_TV_WSS", "3001"))
 PORTA_WS = int(os.environ.get("CONTROLE_TV_WS", "3000"))
 PORTA_ROKU = int(os.environ.get("CONTROLE_ROKU", "8060"))
+PORTA_SAMSUNG = int(os.environ.get("CONTROLE_SAMSUNG", "8001"))
+PORTA_SAMSUNG_WSS = int(os.environ.get("CONTROLE_SAMSUNG_WSS", "8002"))
 PORTA_EMISSOR = int(os.environ.get("CONTROLE_EMISSOR", "8767"))
 ARQ_EMISSOR = os.path.join(PASTA, "emissor.json")
 NO_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
@@ -176,7 +178,7 @@ class WebSocket:
                 dados += parte
             cab, self._sobra = dados.split(b"\r\n\r\n", 1)
             if b" 101" not in cab.split(b"\r\n", 1)[0]:
-                raise OSError("a porta respondeu, mas nao e uma TV LG")
+                raise OSError("a porta respondeu, mas nao e uma TV")
         except Exception:
             s.close()
             raise
@@ -380,8 +382,61 @@ def _testar_roku(ip):
             "uid": "roku-" + d.get("serial-number", ip), "marca": "roku"}
 
 
-def procurar_tvs():
-    achadas, rokus = procurar_ssdp(), procurar_rokus()
+def samsung_info(ip, espera=2.0):
+    """O que a Samsung conta de si, ate em espera. None se o IP nao for de uma TV dela."""
+    sem_certificado = ssl.create_default_context()      # a TV usa um certificado proprio
+    sem_certificado.check_hostname = False
+    sem_certificado.verify_mode = ssl.CERT_NONE
+    d = None
+    for url in ("http://%s:%d/api/v2/" % (ip, PORTA_SAMSUNG), "https://%s:%d/api/v2/" % (ip, PORTA_SAMSUNG_WSS)):
+        try:
+            with urllib.request.urlopen(url, timeout=espera, context=sem_certificado) as r:
+                d = json.loads(r.read(200000))
+            break
+        except (OSError, ValueError) as e:
+            if not isinstance(getattr(e, "reason", e), ConnectionRefusedError):
+                return None             # so tenta a outra porta se a primeira estiver fechada
+    a = d.get("device") if isinstance(d, dict) else None
+    # Geladeiras e caixas de som da marca tambem respondem aqui.
+    if not isinstance(a, dict) or "tv" not in str(a.get("type") or d.get("type")).lower():
+        return None
+    mac = re.sub("[^0-9a-f]", "", str(a.get("wifiMac") or "").lower())
+    nome = re.sub(r"^\[TV\]\s*", "", str(a.get("name") or d.get("name") or "")).strip()[:32]
+    uid = re.sub("^uuid:", "", str(a.get("duid") or a.get("id") or d.get("id") or "").lower())
+    return {"nome": nome if "samsung" in nome.lower() else ("Samsung " + nome).strip(),
+            "uid": "samsung-" + uid if uid else "", "mac": mac if len(mac) == 12 and int(mac, 16) else "",
+            "pede_chave": str(a.get("TokenAuthSupport")).lower() == "true",
+            "quadro": str(a.get("FrameTVSupport")).lower() == "true",
+            "dormindo": str(a.get("PowerState") or "on").lower() != "on"}
+
+
+def _testar_samsung(ip):
+    try:
+        socket.create_connection((ip, PORTA_SAMSUNG), 0.8).close()
+    except ConnectionRefusedError:
+        pass
+    except OSError:
+        return None
+    d = samsung_info(ip)
+    return d and {"ip": ip, "nome": d["nome"], "uid": d["uid"], "marca": "samsung"}
+
+
+def procurar_samsungs(espera=3.0):
+    """As mais antigas respondem como controle remoto; as novas, como aparelho que toca midia."""
+    def perguntar(tipo):
+        return {ip for ip, texto in _perguntar_ssdp(tipo, espera) if "samsung" in texto.lower()}
+    with ThreadPoolExecutor(2) as grupo:
+        ips = set().union(*grupo.map(perguntar, ("urn:samsung.com:device:RemoteControlReceiver:1",
+                                                 "urn:schemas-upnp-org:service:RenderingControl:1")))
+    return [a for a in map(_testar_samsung, sorted(ips)) if a]
+
+
+def procurar_tvs(completa=False):
+    with ThreadPoolExecutor(3) as grupo:
+        achadas, rokus, samsungs = [f.result() for f in [
+            grupo.submit(f) for f in (procurar_ssdp, procurar_rokus, procurar_samsungs)]]
+    # Testar a rede toda pesa no modem: a Samsung so entra nisso se a pessoa pedir ou se nada apareceu.
+    falta_samsung = not samsungs and (completa or not (achadas or rokus))
     ip = meu_ip()
     # So varre redes tipicas de casa; nunca a rede de dados moveis.
     if ip and (ip.startswith("192.168.") or ip.startswith("172.")) \
@@ -392,7 +447,9 @@ def procurar_tvs():
             achadas = varrer(_testar_ip, alvos)
         if not rokus:
             rokus = varrer(_testar_roku, alvos)
-    return achadas + rokus
+        if falta_samsung:
+            samsungs = varrer(_testar_samsung, alvos)
+    return achadas + samsungs + rokus
 
 
 def acordar(macs, ip):
@@ -1225,8 +1282,369 @@ class Roku:
                 "alerta": self.AJUSTE if self.limitado and self.situacao == "conectada" else ""}
 
 
+# ---------------------------------------------------------------- Samsung
+
+class Samsung(TV):
+    """Uma Samsung de 2016 em diante (Tizen).
+
+    Conferido com projetos abertos (samsungtvws, Home Assistant e openHAB): na primeira
+    conexao a TV pergunta se pode, e devolve uma chave que vale dai em diante.
+    """
+
+    NOME = "Controle de Casa"               # aparece no pedido que surge na tela da TV
+    TECLAS = {
+        "UP": "UP", "DOWN": "DOWN", "LEFT": "LEFT", "RIGHT": "RIGHT", "ENTER": "ENTER",
+        "BACK": "RETURN", "HOME": "HOME", "EXIT": "EXIT", "MENU": "MENU", "INFO": "INFO",
+        "GUIDE": "GUIDE", "LIST": "CH_LIST", "DASH": "PLUS100", "MUTE": "MUTE",
+        "VOLUMEUP": "VOLUP", "VOLUMEDOWN": "VOLDOWN", "CHANNELUP": "CHUP", "CHANNELDOWN": "CHDOWN",
+        "RED": "RED", "GREEN": "GREEN", "YELLOW": "YELLOW", "BLUE": "CYAN",
+        "PLAY": "PLAY", "PAUSE": "PAUSE", "REWIND": "REWIND", "FASTFORWARD": "FF",
+    }
+    TECLAS.update((n, n) for n in "0123456789")
+    # As Samsung mais novas nao mandam a lista de apps: pergunta por estes, um a um. O nome
+    # mostrado e o que a TV responde; numero que ela nao conhece simplesmente nao aparece.
+    APPS = ("3201907018807 11101200001 111299001912 3201910019365 3201512006785 3201901017640 "
+            "3202204027038 3201908019022 3202301029760 3201601007230 3201807016597 3201606009684 "
+            "3201808016802 3201611010983 3201608010191 org.tizen.browser").split()
+    RECUSOU = ("Toque em “Tentar de novo” e escolha Permitir na tela da TV. Se o pedido não aparecer, abra na TV "
+               "Configurações > Geral (ou Conexão) > Gerenciador de dispositivos externos > Gerenciador de conexão "
+               "de dispositivos, e libere o “Controle de Casa”.")
+    ANTIGA = ("Esta Samsung é de um modelo mais antigo, que conversa de outro jeito. Por enquanto este controle "
+              "só funciona com as Samsung de 2016 em diante.")
+
+    def __init__(self, cfg, salvar):
+        self.recado = ""
+        self._escrito = ""                  # a TV troca o texto inteiro a cada envio
+        self._tipos = {}
+        self._quadro_tv = cfg.get("quadro") is True     # The Frame: desligar e segurar o botao
+        self._lista = threading.Event()
+        self._passo = threading.Lock()
+        self._ultima = 0
+        self._ligando = False
+        super().__init__(cfg, salvar)
+        self.mudo = None                    # ela nao conta se esta no mudo
+        self.entradas = [{"id": "KEY_HDMI", "nome": "HDMI", "ligada": False},
+                         {"id": "KEY_SOURCE", "nome": "Escolher na tela da TV", "ligada": False}]
+
+    # conexao ------------------------------------------------------------
+    def _abrir_canal(self, seguro=True):
+        url = "%s://%s:%d/api/v2/channels/samsung.remote.control?name=%s" % (
+            "wss" if seguro else "ws", self.cfg["ip"], PORTA_SAMSUNG_WSS if seguro else PORTA_SAMSUNG,
+            urllib.parse.quote(base64.b64encode(self.NOME.encode()).decode(), safe=""))
+        if seguro and self.cfg.get("chave"):
+            url += "&token=" + urllib.parse.quote(self.cfg["chave"], safe="")
+        return WebSocket(url)
+
+    def _conectar(self):
+        d = samsung_info(self.cfg["ip"])
+        if d is None:
+            raise OSError("sem resposta de " + self.cfg["ip"])
+        if self.cfg.get("uid") and d["uid"] and self.cfg["uid"] != d["uid"]:
+            raise OSError("outra TV esta usando esse IP")
+        self._guardar(d)
+        if d["dormindo"]:                   # em algumas, so abrir a conversa ja liga a TV
+            raise OSError("a TV esta em espera")
+        try:
+            ws = self._abrir_canal()
+        except (OSError, ValueError):
+            if d["pede_chave"]:
+                raise
+            ws = self._abrir_canal(seguro=False)        # as primeiras, de 2016
+        self._ws = ws
+        if not self.ativa.is_set():
+            raise OSError("outra TV foi escolhida")
+        respondeu = threading.Event()
+
+        def perguntando():                  # sem resposta logo, o pedido esta na tela da TV
+            if not respondeu.wait(0.8 if d["pede_chave"] and not self.cfg.get("chave") else 3) \
+                    and self._ws is ws and self.ativa.is_set():
+                self.situacao = "autorizar"
+                if not respondeu.wait(90):  # a TV sumiu com o pedido aberto
+                    ws.fechar()
+        threading.Thread(target=perguntando, daemon=True).start()
+        try:
+            while True:
+                m = self._evento(ws)
+                evento = m.get("event")
+                if evento == "ms.channel.connect":
+                    break
+                if evento == "ms.error":
+                    self._recusou(self.ANTIGA)
+                if evento == "ms.channel.unauthorized":
+                    self._recusou(self.RECUSOU)
+                if evento == "ms.channel.timeOut":
+                    raise OSError("ninguem respondeu ao pedido")
+        except (OSError, ValueError):
+            # Insistir faria o pedido voltar a tela da TV sem parar.
+            if self.situacao == "autorizar" and self._ws is ws and not getattr(ws, "meu", False):
+                self._recusou(self.RECUSOU)
+            raise
+        finally:
+            respondeu.set()
+        chave = (m.get("data") or {}).get("token")
+        self.motivo = self.recado = ""
+        if chave and str(chave) != self.cfg.get("chave"):
+            self.cfg["chave"] = str(chave)
+            self._salvar()
+
+    def _recusou(self, recado):
+        self.motivo, self.recado = "recusou", recado
+        raise Falha(recado)
+
+    def _recomecar(self):
+        if self._ws:
+            self._ws.meu = True             # quem encerrou foi o controle, nao a TV
+        super()._recomecar()
+
+    @staticmethod
+    def _evento(ws):
+        m = json.loads(ws.receber())
+        return m if isinstance(m, dict) else {}
+
+    def _guardar(self, d):
+        """Guarda o que e preciso para reconhecer e ligar a TV depois que ela dormir."""
+        novo = {"uid": self.cfg.get("uid") or d["uid"], "quadro": d["quadro"]}
+        if d["mac"]:
+            novo["macs"] = [d["mac"]]
+        self._quadro_tv = d["quadro"]
+        if any(self.cfg.get(k) != v for k, v in novo.items()):
+            self.cfg.update(novo)
+            self._salvar()
+
+    def _seguir_tv(self):
+        """O roteador pode ter trocado o IP da TV: acha de novo pelo numero dela."""
+        uid = self.cfg.get("uid")
+        for a in procurar_samsungs() if uid else ():
+            if a["uid"] == uid and a["ip"] != self.cfg["ip"]:
+                self.cfg["ip"] = a["ip"]
+                self._salvar()
+                self._acordar_laco.set()
+
+    def _escutar(self):
+        ws = self._ws
+        self._escrito = ""
+        self.situacao = "conectada"
+        threading.Thread(target=self._preparar, args=(ws,), daemon=True).start()
+        threading.Thread(target=self._olhar_energia, args=(ws,), daemon=True).start()
+        threading.Thread(target=self._vigiar, args=(ws,), daemon=True).start()
+        while True:
+            try:
+                m = self._evento(ws)
+            except ValueError:
+                continue
+            evento = m.get("event")
+            if evento == "ed.installedApp.get":
+                self._receber_apps(m)
+            elif evento in ("ms.remote.imeStart", "ms.remote.imeEnd"):
+                self._escrito = ""          # abriu ou fechou um campo de texto
+            elif evento == "ms.error" and "ms.remote.control" in str(m.get("data")):
+                self._recusou(self.ANTIGA)
+
+    def _olhar_energia(self, ws):
+        """Em espera, a TV ainda responde na rede: pergunta de vez em quando se ela dormiu."""
+        while self._ws is ws:
+            time.sleep(5)
+            if USO.agora() and self._ws is ws:
+                d = samsung_info(self.cfg["ip"])
+                if d and d["dormindo"]:
+                    self.situacao = "desligada"
+                    ws.fechar()
+
+    def _preparar(self, ws):
+        self._lista.clear()
+        try:
+            self._mandar("ms.channel.emit", {"event": "ed.installedApp.get", "to": "host"})
+        except Falha:
+            return
+        if self._lista.wait(4) or self.apps:
+            return
+        achados = []
+        for ident in self.APPS:
+            if self._ws is not ws:
+                return
+            nome = self._app(ident)
+            if nome and nome not in [a["nome"] for a in achados]:
+                achados.append({"id": ident, "nome": nome})
+        self.apps = achados
+
+    def _receber_apps(self, m):
+        lista = (m.get("data") or {}).get("data")
+        lista = [a for a in lista if isinstance(a, dict) and a.get("appId")] if isinstance(lista, list) else []
+        if lista:
+            self._tipos = {str(a["appId"]): a.get("app_type") for a in lista}
+            self.apps = sorted(({"id": str(a["appId"]), "nome": str(a.get("name") or a["appId"])} for a in lista),
+                               key=lambda a: a["nome"].casefold())
+            self._lista.set()
+
+    def _app(self, ident, abrir=False):
+        """Pergunta por um app, ou abre. Devolve o nome dele, ou None se a TV nao aceitou."""
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    "http://%s:%d/api/v2/applications/%s" % (self.cfg["ip"], PORTA_SAMSUNG, ident),
+                    b"" if abrir else None, method="POST" if abrir else "GET"), timeout=4) as r:
+                d = json.loads(r.read(100000) or b"{}")
+        except (OSError, ValueError):
+            return None
+        return (str(d.get("name") or "") or ident) if isinstance(d, dict) else None
+
+    # comandos -----------------------------------------------------------
+    def _mandar(self, metodo, dados):
+        ws = self._ws
+        if not ws or self.situacao != "conectada":
+            raise Falha("A TV não está conectada.")
+        try:
+            ws.enviar(json.dumps({"method": metodo, "params": dados}))
+        except OSError:
+            ws.fechar()
+            raise Falha("A conexão com a TV caiu. Tentando de novo.")
+
+    def _tecla(self, tecla, jeito="Click"):
+        with self._passo:                   # toques colados demais se perdem
+            time.sleep(max(0, min(0.1, self._ultima + 0.1 - time.time())))
+            self._mandar("ms.remote.control", {"Cmd": jeito, "DataOfCmd": tecla, "Option": "false",
+                                               "TypeOfRemote": "SendRemoteKey"})
+            self._ultima = time.time()
+
+    def botao(self, nome):
+        if nome not in self.TECLAS:
+            raise Falha("A Samsung não tem esse botão.")
+        self._tecla("KEY_" + self.TECLAS[nome])
+
+    def mover(self, *a):
+        raise Falha("Nesta TV, use as setas.")
+
+    rolar = clicar = mover
+
+    def _escrever(self, texto):
+        self._mandar("ms.channel.emit", {"event": "custom.remote.textReceived", "to": "broadcast"})
+        self._mandar("ms.remote.control", {"Cmd": base64.b64encode(texto.encode()).decode(),
+                                           "DataOfCmd": "base64", "TypeOfRemote": "SendInputString"})
+        self._escrito = texto
+
+    def texto(self, t):
+        self._escrever(self._escrito + t)
+
+    def apagar(self, n):
+        self._escrever(self._escrito[:-n])
+
+    def confirmar_texto(self):
+        self._mandar("ms.remote.control", {"TypeOfRemote": "SendInputEnd"})
+        self._escrito = ""
+
+    def abrir(self, ident):
+        if ident == "com.webos.app.livetv":     # o botao "TV ao vivo" da pagina
+            return self._tecla("KEY_TV")
+        if not re.fullmatch(r"[\w.\-]{1,80}", ident):
+            raise Falha("App desconhecido.")
+        if self.situacao != "conectada":
+            raise Falha("A TV não está conectada.")
+        if self._app(ident, abrir=True) is None:
+            self._mandar("ms.channel.emit", {"event": "ed.apps.launch", "to": "host", "data": {
+                "appId": ident, "metaTag": "",
+                "action_type": "NATIVE_LAUNCH" if self._tipos.get(ident, 2) != 2 else "DEEP_LINK"}})
+
+    def trocar_entrada(self, ident):
+        if ident not in [e["id"] for e in self.entradas]:
+            raise Falha("Entrada desconhecida.")
+        self._tecla(ident)
+
+    def pedir(self, *a, **k):
+        raise Falha("Esta TV não aceita um número exato de volume. Diga: aumenta 5 o volume, ou abaixa 5 o volume.")
+
+    def icone(self, app):
+        return None
+
+    def energia(self):
+        if self._ligando and self.situacao != "conectada":
+            return "Pedi para a TV ligar"
+        d = samsung_info(self.cfg["ip"], 1.5)
+        if self.situacao == "conectada" and not (d and d["dormindo"]):
+            self._ligando = False           # se ainda estava chamando, para: senao ligaria de novo
+            if self._quadro_tv:
+                threading.Thread(target=self._segurar_desliga, args=(self._ws,), daemon=True).start()
+            else:
+                self._tecla("KEY_POWER")
+                self._desligou(self._ws)
+            return "Desligando a TV"
+        if not d and not self.cfg.get("macs"):
+            raise Falha("Ligue a TV pelo botão dela desta vez. Depois eu aprendo a ligar.")
+        self._ligando = True
+        threading.Thread(target=self._chamar, args=(self.cfg.get("macs") or [],), daemon=True).start()
+        return "Pedi para a TV ligar"
+
+    def _segurar_desliga(self, ws):
+        """Na The Frame um toque so mostra o quadro; segurando, ela desliga."""
+        try:
+            for _ in range(40):
+                self._tecla("KEY_POWER", "Press")
+            self._tecla("KEY_POWER", "Release")
+        except Falha:
+            return
+        self._desligou(ws)
+
+    def _desligou(self, ws):
+        self._calma = time.time() + 8
+        time.sleep(0.3)
+        self.situacao = "desligada"
+        if ws:
+            ws.fechar()
+
+    def _chamar(self, macs):
+        """Liga pela rede. Se ela atender em espera e nao ligar, aperta o botao por dentro."""
+        with self._chamando:
+            self.alerta, self._calma = "", 0
+            comeco = time.time()
+            sinais, atendeu, aperto, procura = 0, False, comeco + 6, comeco + 12
+            while time.time() < comeco + 45 and self._ligando and not self.removida:
+                USO.marcar()                    # termina de ligar mesmo se a pagina fechar
+                d = samsung_info(self.cfg["ip"], 1.5)
+                if d and not d["dormindo"]:
+                    self._acordar_laco.set()
+                    if self.situacao in ("conectada", "autorizar", "negado"):
+                        self._ligando = False
+                elif self._ligando:
+                    atendeu = atendeu or bool(d)
+                    if macs:
+                        sinais += acordar(macs, self.cfg["ip"])[0]
+                    if d and time.time() > aperto and self.cfg.get("chave"):
+                        self._apertar_dormindo()
+                        aperto = time.time() + 12
+                    if not d and time.time() > procura:     # pode ter acordado com outro endereco
+                        self._seguir_tv()
+                        procura = time.time() + 12
+                time.sleep(1)
+            if self._ligando and not self.removida:
+                self._ligando = False
+                self.alerta = ("A TV não ligou. Ligue pelo controle dela desta vez e procure, nas configurações de "
+                               "rede da TV, a opção de ligar pelo celular. Sinais enviados: %d. Ela respondeu "
+                               "dormindo: %s." % (sinais, "sim" if atendeu else "não"))
+
+    def _apertar_dormindo(self):
+        ws = None
+        try:
+            ws = self._abrir_canal()
+            time.sleep(1.5)
+            d = samsung_info(self.cfg["ip"], 1.5)
+            if d and d["dormindo"]:             # abrir a conversa pode ter bastado: ai nao aperta
+                ws.enviar(json.dumps({"method": "ms.remote.control", "params": {
+                    "Cmd": "Click", "DataOfCmd": "KEY_POWER", "Option": "false", "TypeOfRemote": "SendRemoteKey"}}))
+                time.sleep(0.5)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if ws:
+                ws.fechar()
+
+    def estado(self):
+        if self.situacao == "conectada":
+            self.alerta = ""
+        return {"marca": "samsung", "situacao": self.situacao, "motivo": "", "recado": self.recado,
+                "externo": False, "volume": None, "mudo": False, "alerta": self.alerta, "modelo": "",
+                "apps": self.apps, "entradas": self.entradas, "botoes": list(self.TECLAS), "energia": True}
+
+
 def nova_tv(cfg, salvar):
-    return (Roku if cfg.get("marca") == "roku" else TV)(cfg, salvar)
+    return {"roku": Roku, "samsung": Samsung}.get(cfg.get("marca"), TV)(cfg, salvar)
 
 
 # ------------------------------------------------ Ar-condicionado LG (ThinQ)
@@ -2438,14 +2856,14 @@ class Gerente:
         self.cfg.casa = nome
         self.cfg.salvar()
 
-    def procurar(self, sozinho=False):
+    def procurar(self, sozinho=False, completa=False):
         if self.procurando:
             return
         self.procurando = True
 
         def busca():
             try:
-                self.achadas = procurar_tvs()
+                self.achadas = procurar_tvs(completa)
                 if sozinho and len(self.achadas) == 1 and not self.cfg.tvs:
                     self.adicionar(self.achadas[0]["ip"])
             finally:
@@ -2461,7 +2879,7 @@ class Gerente:
             raise Falha("Use o endereço da TV dentro da sua rede, como 192.168.0.50")
         ip = str(end)
         achada = next((a for a in self.achadas if a["ip"] == ip), None) \
-            or _testar_roku(ip) or _testar_roku(ip) or {"ip": ip}      # um Roku lento nao pode virar TV LG
+            or _testar_roku(ip) or _testar_samsung(ip) or _testar_roku(ip) or {"ip": ip}      # um Roku lento nao pode virar TV LG
         cfg = next((t for t in self.cfg.tvs if self._mesma(t, achada)), None)
         if cfg is None:
             cfg = {"id": uuid.uuid4().hex[:8], "ip": ip,
@@ -2496,7 +2914,7 @@ class Gerente:
         d = self._dados(ident)
         if not d:
             raise Falha("Esse aparelho não está mais na lista.")
-        if not ident.startswith(("tv:", "ar:")):
+        if not ident.startswith(("tv:", "ar:")) or d.get("marca") == "samsung":
             raise Falha("Esse aparelho só tem um modelo de controle.")
         if modelo not in ("", "original"):
             raise Falha("Escolha um dos modelos de controle.")
@@ -2570,7 +2988,8 @@ class Gerente:
                     "casa": d.get("casa", "")}
         return {
             "versao": VERSAO, "ativo": ativo, "tipo": tipo,
-            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], marca=t.get("marca") or "", modelo=t.get("modelo") or "", info=("Roku · " if t.get("marca") == "roku" else "TV · ") + t["ip"])
+            "aparelhos": [dict(lugar(t), id="tv:" + t["id"], marca=t.get("marca") or "", modelo=None if t.get("marca") == "samsung" else t.get("modelo") or "",
+                               info={"roku": "Roku · ", "samsung": "Samsung · "}.get(t.get("marca"), "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
                          + [dict(lugar(a), id="ar:" + a["id"], marca=a.get("marca") or "", modelo=a.get("modelo") or "", info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
                             for a in self.cfg.ares]
@@ -2776,13 +3195,13 @@ class Voz:
             return self._desligar_tudo(), antes
         fala_ar = tem(r"ar|ar condicionado|paleta|aleta|palheta|temperatura|graus?|vento|ventilacao|ventilador|oscila\w*|"
                       r"horarios?|temporizador|timer|agendamento|esfria\w*|esquenta\w*|gela\w*|refrigera\w*|calor|frio|quente|modo \w+|economia")
-        fala_tv = tem(r"tv|teve|televisao|roku|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
+        fala_tv = tem(r"tv|teve|televisao|roku|samsung|volume|canal|canais|mudo|som|hdmi|entrada|menu|antena")
         fala_luz = tem(r"luz|luzes|lampada|lampadas|abajur|brilho|acend\w+")
-        if not fala_luz and not fala_ar and not tem("tv|teve|televisao|roku|botao|tecla"):
+        if not fala_luz and not fala_ar and not tem("tv|teve|televisao|roku|samsung|botao|tecla"):
             # dentro da tela da lampada basta dizer a cor
             fala_luz = (antes or ("" if self.central else self.g.cfg.ativo) or "").startswith("ir:") \
                 and self._tecla_luz(t, tem)
-        if fala_luz and not tem("ar|tv|teve|televisao|roku"):
+        if fala_luz and not tem("ar|tv|teve|televisao|roku|samsung"):
             tipo = "ir"
         elif fala_ar and not (fala_tv and not tem("ar")):
             tipo = "ar"
@@ -2796,7 +3215,7 @@ class Voz:
             tipo = "tv"
         else:
             tipo = ativo or "tv"
-        citou = tem("tv|teve|televisao|roku|ar|luz|lampada") or set(t.split()) & COMODOS
+        citou = tem("tv|teve|televisao|roku|samsung|ar|luz|lampada") or set(t.split()) & COMODOS
         if antes and antes.startswith(tipo) and not citou:
             ident = antes
         else:
@@ -3088,7 +3507,7 @@ class Voz:
                 tv.botao(b)
 
         if tem("desmuta|tira do mudo|sai do mudo|desliga o mudo|(?:volta|liga|devolve)(?: com)? o som"):
-            if tv.mudo:
+            if tv.mudo is not False:        # a Samsung nao conta se esta no mudo
                 aperta("MUTE")
             return "Som ligado"
         if tem("mudo|muta|silencia|silencio|sem som|(?:tira|corta|desliga) o som"):
@@ -3633,6 +4052,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 
 <section id="v-adicionar" hidden>
 <div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Adicionar TV ou Roku</h1></div>
+<p class="dica">Funciona com LG, Samsung de 2016 em diante e Roku. A marca é reconhecida sozinha.</p>
 <p id="pBusca" class="dica" role="status"></p>
 <button id="bAut" class="pri" hidden></button>
 <div id="lAch" class="lista"></div>
@@ -3784,7 +4204,7 @@ let alturas={};try{alturas=JSON.parse(localStorage.getItem('alturas'))||{}}catch
 document.querySelector('main').addEventListener('scroll',e=>{const r=remNaTela();if(!r)return;alturas[r]=e.target.scrollTop;try{localStorage.setItem('alturas',JSON.stringify(alturas))}catch(e){}},{passive:true});
 $('cTentar').onclick=()=>manda('tentar').then(le);
 $('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
-$('busca').onclick=()=>manda('procurar').then(le);
+$('busca').onclick=()=>manda('procurar',{completa:true}).then(le);
 $('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
 $('fT').onsubmit=async e=>{e.preventDefault();const v=$('tx').value;if(!v){avisa('Escreva algo antes de enviar.');return}if(await manda('texto',{texto:v}))$('tx').value=''};
 $('apaga').onclick=()=>manda('apagar',{n:1});$('conf').onclick=()=>manda('confirmar');
@@ -3831,11 +4251,11 @@ const autoFav=()=>FAV.map(f=>apps().find(a=>f.test(a.nome.trim()))).filter(Boole
 /* sem estrela nesta TV, vao os mais comuns; as estrelas de apps de outra TV sao mantidas */
 const favs=()=>{const f=(est.ajustes.favoritos||[]).map(n=>apps().find(a=>a.nome===n)).filter(Boolean);return f.length?f:autoFav()};
 const estrelas=F=>ajusta({favoritos:[...(est.ajustes.favoritos||[]).filter(n=>!apps().some(a=>a.nome===n)),...F].slice(-60)});
-function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca==='roku';
+function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca==='roku',ss=t.marca==='samsung';
   if(mudou('botoes',[t.marca,t.botoes,!t.entradas.length])){const tem=n=>!t.botoes||t.botoes.includes(n);
     $$('[data-b]').forEach(b=>b.hidden=!tem(b.dataset.b));
     $$('.num,.cor,.txt14,[data-bloco=volume],[data-bloco=midia]').forEach(g=>{const bs=[...g.querySelectorAll('[data-b]')];g.classList.toggle('vazio',bs.length>0&&(g.dataset.bloco==='volume'||g.matches('.num')?!tem(g.dataset.bloco==='volume'?'VOLUMEUP':'1'):bs.every(b=>b.hidden)))});
-    $('mToque').hidden=$('bNum').hidden=rk;if(rk)modo(false);
+    $('mToque').hidden=rk||ss;$('bNum').hidden=rk;if(rk||ss)modo(false);
     $$('.cv').forEach(e=>e.classList.toggle('vazio',!tem('VOLUMEUP')));PECAS.midia.classList.toggle('sv',!tem('VOLUMEUP'));
     /* no Roku a mesma tecla toca e pausa; na LG sao duas */
     if(rk)$('bPausa').hidden=true;$('bPlay').querySelector('use').setAttribute('href',rk?'#i-pp':'#i-play');$('bPlay').setAttribute('aria-label',rk?'Tocar ou pausar':'Tocar');$('nomeNum').textContent=$('tNum').textContent=rk?'Mídia':'Números';
@@ -3867,10 +4287,10 @@ function pintaLista(){
         nos.push(linha(b,bi('lapis','Editar: '+d.nome,()=>edita(d))))}}
     $('lDisp').replaceChildren(...nos)}
   $('bConta').textContent=$('bConta2').textContent=est.lg?'Conta LG do ar-condicionado':'Adicionar ar-condicionado LG';
-  if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},(a.marca==='roku'?'Roku · ':'TV LG · ')+a.ip)));
+  if(mudou('ach',est.achadas))$('lAch').replaceChildren(...est.achadas.map(a=>bt(a.nome,async()=>{if(await manda('adicionar',{ip:a.ip})){aba='controle';folha=''}le()},({roku:'Roku · ',samsung:'Samsung · '}[a.marca]||'TV LG · ')+a.ip)));
   const falta=est.tv&&est.tv.situacao==='negado';$('bAut').hidden=!falta;if(falta)$('bAut').textContent='Autorizar '+est.aparelhos.find(x=>x.id===est.ativo).nome;
   $('busca').disabled=est.procurando;
-  $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 20 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN.';
+  $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 40 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN. Depois toque em “Procurar de novo”, que faz uma busca mais completa.';
   $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg;
   $$('.bHs').forEach(b=>b.textContent=est.hs?'Conta Hisense':'Adicionar ar-condicionado Hisense');$('hsNova').hidden=est.hs;$('hsOk').hidden=!est.hs}
 
@@ -4009,7 +4429,7 @@ function pinta(){if(!est||parado)return;
   const ini=['aparelhos','adicionar','editar','conta','hisense','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle de Casa';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
-  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'&&!est.tv.energia?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'&&!est.tv.energia?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?est.tv.recado||recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
   const org=original(),era=remNaTela();if(org&&v==='numeros')v=aba='controle';if(org&&(v==='controle'||v==='ar'))v=org;
   const tem=!!d&&d.modelo!=null&&(v==='controle'||v==='ar'||REMS.includes(v));$('modelo').hidden=!tem;
   if(tem&&mudou('modelo',[org,est.tipo])){$('modelo').querySelector('use').setAttribute('href',org?'#i-roda':'#i-teclas');$('modelo').setAttribute('aria-label',org?'Trocar para o controle simples':'Trocar para o controle igual ao '+(est.tipo==='ar'?'do ar':'da TV'))}
@@ -4184,7 +4604,7 @@ class Pedido(BaseHTTPRequestHandler):
             elif c == "lg_sair":
                 g.sair_lg()
             elif c == "procurar":
-                g.procurar()
+                g.procurar(completa=d.get("completa") is True)
             elif c == "adicionar":
                 g.adicionar(texto_de(d, "ip"))
             elif c == "selecionar":

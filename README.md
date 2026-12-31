@@ -1,6 +1,6 @@
 # Controle de Casa
 
-Controle remoto pelo celular para TVs LG (webOS), Roku e ar-condicionado LG (ThinQ) e Hisense (ConnectLife). Roda no Termux, no Android, em um arquivo só.
+Controle remoto pelo celular para TVs LG (webOS), Samsung (2016 em diante), Roku e ar-condicionado LG (ThinQ) e Hisense (ConnectLife). Roda no Termux, no Android, em um arquivo só.
 
 ## Instalar
 

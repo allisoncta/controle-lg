@@ -23,7 +23,7 @@ const TAMANHOS = [
 
 function pagina(arquivo, nome) {
   const py = 'import importlib.util as u,sys\nsys.dont_write_bytecode=True\ns=u.spec_from_file_location("m",sys.argv[1])\n' +
-    'm=u.module_from_spec(s);s.loader.exec_module(m);sys.stdout.buffer.write(getattr(m,sys.argv[2]).encode())';
+    'm=u.module_from_spec(s);s.loader.exec_module(m);import json;sys.stdout.buffer.write(eval(sys.argv[2],{"m":m,"json":json}).encode())';
   return execFileSync('python3', ['-c', py, path.join(RAIZ, arquivo), nome], { maxBuffer: 1 << 26 }).toString();
 }
 
@@ -40,19 +40,25 @@ const arHS = { ...arLG, alvo: 22, ambiente: 27, passo: 1, silencio: true, rapido
 const aparelhos = [
   { id: 'tv:a', nome: 'TV da Sala de Estar', comodo: 'Sala', casa: 'Casa', marca: '', modelo: '', info: 'TV · 192.168.0.101' },
   { id: 'tv:r', nome: 'Roku do quarto', comodo: 'Quarto', casa: 'Casa', marca: 'roku', modelo: '', info: 'Roku · 192.168.0.102' },
+  { id: 'tv:s', nome: 'Samsung 7 Series (50)', comodo: 'Quarto de hóspedes', casa: 'Praia', marca: 'samsung', modelo: null, info: 'Samsung · 192.168.0.103' },
   { id: 'ar:l', nome: 'Ar-condicionado do escritório', comodo: 'Escritório', casa: 'Casa', marca: '', modelo: '', info: 'Ar-condicionado LG' },
   { id: 'ar:h', nome: 'Ar do quarto', comodo: 'Quarto', casa: 'Casa', marca: 'hisense', modelo: '', info: 'Ar-condicionado Hisense' },
   { id: 'ir:z', nome: 'Lâmpada da varanda', comodo: 'Varanda', casa: 'Praia', info: 'Lâmpada · infravermelho' },
 ];
-const base = { versao: '9.99', aparelhos, casa: 'Casa', procurando: false, achadas: [{ nome: 'TV da cozinha', ip: '192.168.0.120', marca: '' }],
+const base = { versao: '9.99', aparelhos, casa: 'Casa', procurando: false, achadas: [{ nome: 'TV da cozinha', ip: '192.168.0.120', marca: '' }, { nome: 'Samsung Crystal UHD 65 da varanda', ip: '192.168.0.121', marca: 'samsung' }, { nome: 'Roku Express', ip: '192.168.0.122', marca: 'roku' }],
   tv: null, ar: null, ir: null, lg: true, hs: true, internet: 8770, ajustes: { favoritos: null, cor: 'coral', grande: false, vibrar: false } };
 function com(id, dados, modelo = '') {
   const tipo = id.slice(0, 2);
-  return { ...base, ativo: id, tipo, [tipo]: dados, aparelhos: aparelhos.map(a => a.id === id && 'modelo' in a ? { ...a, modelo } : a) };
+  return { ...base, ativo: id, tipo, [tipo]: dados, aparelhos: aparelhos.map(a => a.id === id && a.modelo != null ? { ...a, modelo } : a) };
 }
+// Botoes e recados vem do proprio programa, para o teste nao ficar para tras.
+const SAMSUNG = JSON.parse(pagina('controle-lg.py', 'json.dumps({"botoes":list(m.Samsung.TECLAS),"recusou":m.Samsung.RECUSOU,"antiga":m.Samsung.ANTIGA})'));
 const roku = { ...tvLG, marca: 'roku', volume: null, energia: false, entradas: [],
   botoes: ['UP', 'DOWN', 'LEFT', 'RIGHT', 'ENTER', 'HOME', 'BACK', 'PLAY', 'REWIND', 'FASTFORWARD', 'INFO', 'REPLAY'] };
 const rokuTV = { ...roku, energia: true, botoes: undefined };
+const samsung = { ...tvLG, marca: 'samsung', volume: null, energia: true, recado: '',
+  entradas: [{ id: 'KEY_HDMI', nome: 'HDMI', ligada: false }, { id: 'KEY_SOURCE', nome: 'Escolher na tela da TV', ligada: false }],
+  botoes: SAMSUNG.botoes };
 const TV = com('tv:a', tvLG), semLogin = { ...TV, lg: false, hs: false };
 const aba = n => `folha='';aba='${n}';pinta();topo()`, folha = n => `ir('${n}')`;
 const CONTROLE = [
@@ -71,6 +77,14 @@ const CONTROLE = [
   ['roku-desligado', com('tv:r', { ...roku, situacao: 'desligada' }), aba('controle')],
   ['roku', com('tv:r', roku), aba('controle')],
   ['roku-original', com('tv:r', rokuTV, 'original'), aba('controle')],
+  ['samsung', com('tv:s', samsung), aba('controle')],
+  ['samsung-numeros', com('tv:s', samsung), aba('numeros')],
+  ['samsung-apps', com('tv:s', { ...samsung, apps: samsung.apps.slice(0, 3) }), aba('apps')],
+  ['samsung-texto', com('tv:s', samsung), aba('texto')],
+  ['samsung-autorizar', com('tv:s', { ...samsung, situacao: 'autorizar' }), aba('controle')],
+  ['samsung-recusada', com('tv:s', { ...samsung, situacao: 'negado', recado: SAMSUNG.recusou }), aba('controle')],
+  ['samsung-antiga', com('tv:s', { ...samsung, situacao: 'negado', recado: SAMSUNG.antiga }), aba('controle')],
+  ['samsung-nao-ligou', com('tv:s', { ...samsung, situacao: 'desligada', alerta: 'A TV não ligou. Ligue pelo controle dela desta vez e procure, nas configurações de rede da TV, a opção de ligar pelo celular. Sinais enviados: 312. Ela respondeu dormindo: sim.' }), aba('controle')],
   ['ar-lg', com('ar:l', arLG), aba('controle')],
   ['ar-lg-original', com('ar:l', arLG, 'original'), aba('controle')],
   ['ar-hisense', com('ar:h', arHS), aba('controle')],
@@ -79,6 +93,8 @@ const CONTROLE = [
   ['ar-erro', com('ar:h', { ...arHS, erro: 'O ar está sem Wi-Fi ou fora da tomada.' }), aba('controle')],
   ['lampada', com('ir:z', { erro: null, codigos: 0, total: 4 }), aba('controle')],
   ['adicionar', TV, folha('adicionar')],
+  ['adicionar-procurando', { ...TV, procurando: true, achadas: [] }, folha('adicionar')],
+  ['adicionar-nada', { ...TV, achadas: [] }, folha('adicionar')],
   ['editar', TV, 'edita(est.aparelhos[0])'],
   ['conta-lg', semLogin, folha('conta')],
   ['conta-lg-conectada', TV, folha('conta')],
@@ -161,7 +177,7 @@ async function conferir() {
   for (const [arquivo, lista] of grupos)
     for (const [nome, estado, acao, qualPagina = 'PAGINA'] of lista) {
       if (!nome.includes(filtro)) continue;
-      html[arquivo + qualPagina] ??= pagina(arquivo, qualPagina);
+      html[arquivo + qualPagina] ??= pagina(arquivo, 'm.' + qualPagina);
       for (const t of TAMANHOS)
         if (!t.grande || arquivo === 'controle-lg.py') fila.push({ i: fila.length, arquivo, nome, estado, acao, t, qualPagina, html: html[arquivo + qualPagina] });
     }
