@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "0.5"
+VERSAO = "0.6"
 PORTA = int(os.environ.get("INTERNET_PORTA", "8770"))
 PASTA = os.path.expanduser(os.environ.get("INTERNET_PASTA", "~/.internet-de-casa"))
 MODEM = "192.168.0.1"
@@ -1386,7 +1386,7 @@ class Pedido(BaseHTTPRequestHandler):
                      ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY")):
             self.send_header(k, v)
         if ficha:
-            self.send_header("Set-Cookie", "vigia=%s; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict" % ficha)
+            self.send_header("Set-Cookie", "vigia=%s; Max-Age=31536000; Path=/; HttpOnly; SameSite=Lax" % ficha)
         self.end_headers()
         self.wfile.write(dados)
 

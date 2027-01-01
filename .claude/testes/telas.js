@@ -46,19 +46,19 @@ const aparelhos = [
   { id: 'ir:z', nome: 'Lâmpada da varanda', comodo: 'Varanda', casa: 'Praia', info: 'Lâmpada · infravermelho' },
 ];
 const base = { versao: '9.99', aparelhos, casa: 'Casa', procurando: false, achadas: [{ nome: 'TV da cozinha', ip: '192.168.0.120', marca: '' }, { nome: 'Samsung Crystal UHD 65 da varanda', ip: '192.168.0.121', marca: 'samsung' }, { nome: 'Roku Express', ip: '192.168.0.122', marca: 'roku' }],
-  tv: null, ar: null, ir: null, lg: true, hs: true, internet: 8770, ajustes: { favoritos: null, cor: 'coral', grande: false, vibrar: false } };
+  tv: null, ar: null, ir: null, lg: true, hs: true, internet: 8770, fora: '', ajustes: { favoritos: null, cor: 'coral', grande: false, vibrar: false } };
 function com(id, dados, modelo = '') {
   const tipo = id.slice(0, 2);
   return { ...base, ativo: id, tipo, [tipo]: dados, aparelhos: aparelhos.map(a => a.id === id && a.modelo != null ? { ...a, modelo } : a) };
 }
 // Botoes e recados vem do proprio programa, para o teste nao ficar para tras.
-const SAMSUNG = JSON.parse(pagina('controle-lg.py', 'json.dumps({"botoes":list(m.Samsung.TECLAS),"recusou":m.Samsung.RECUSOU,"antiga":m.Samsung.ANTIGA})'));
+const PROGRAMA = JSON.parse(pagina('controle-lg.py', 'json.dumps({"botoes":list(m.Samsung.TECLAS),"recusou":m.Samsung.RECUSOU,"antiga":m.Samsung.ANTIGA,"fora":[m.FORA_DESLIGADO,m.FORA_FECHADA,m.FORA_MUDO]})'));
 const roku = { ...tvLG, marca: 'roku', volume: null, energia: false, entradas: [],
   botoes: ['UP', 'DOWN', 'LEFT', 'RIGHT', 'ENTER', 'HOME', 'BACK', 'PLAY', 'REWIND', 'FASTFORWARD', 'INFO', 'REPLAY'] };
 const rokuTV = { ...roku, energia: true, botoes: undefined };
 const samsung = { ...tvLG, marca: 'samsung', volume: null, energia: true, recado: '',
   entradas: [{ id: 'KEY_HDMI', nome: 'HDMI', ligada: false }, { id: 'KEY_SOURCE', nome: 'Escolher na tela da TV', ligada: false }],
-  botoes: SAMSUNG.botoes };
+  botoes: PROGRAMA.botoes };
 const TV = com('tv:a', tvLG), semLogin = { ...TV, lg: false, hs: false };
 const aba = n => `folha='';aba='${n}';pinta();topo()`, folha = n => `ir('${n}')`;
 const CONTROLE = [
@@ -71,6 +71,13 @@ const CONTROLE = [
   ['tv-original', com('tv:a', tvLG, 'original'), aba('controle')],
   ['tv-alerta', com('tv:a', { ...tvLG, alerta: 'Para ligar pelo celular, ative na TV: Configurações, Geral, Dispositivos, Ligar pelo celular.' }), aba('controle')],
   ['tv-desligada', com('tv:a', { ...tvLG, situacao: 'desligada' }), aba('controle')],
+  ['tv-desligada-original', com('tv:a', { ...tvLG, situacao: 'desligada' }, 'original'), aba('controle')],
+  ['tv-desligada-numeros', com('tv:a', { ...tvLG, situacao: 'desligada' }), aba('numeros')],
+  ['tv-desligada-apps', com('tv:a', { ...tvLG, situacao: 'desligada', apps: [], entradas: [] }), aba('apps')],
+  ['tv-desligada-texto', com('tv:a', { ...tvLG, situacao: 'desligada' }), aba('texto')],
+  ['tv-nao-ligou', com('tv:a', { ...tvLG, situacao: 'desligada', alerta: 'A TV não ligou. Sinais enviados: 312. Endereços da TV: Wi-Fi, cabo. Ela respondeu dormindo: não.' }), aba('controle')],
+  ['roku-tv-desligado-original', com('tv:r', { ...rokuTV, situacao: 'desligada' }, 'original'), aba('controle')],
+  ['samsung-desligada', com('tv:s', { ...samsung, situacao: 'desligada' }), aba('controle')],
   ['tv-recusada', com('tv:a', { ...tvLG, situacao: 'negado', motivo: 'too many pairing requests' }), aba('controle')],
   ['tv-autorizar', com('tv:a', { ...tvLG, situacao: 'autorizar' }), aba('controle')],
   ['tv-conectando', com('tv:a', { ...tvLG, situacao: 'conectando' }), aba('controle')],
@@ -82,8 +89,8 @@ const CONTROLE = [
   ['samsung-apps', com('tv:s', { ...samsung, apps: samsung.apps.slice(0, 3) }), aba('apps')],
   ['samsung-texto', com('tv:s', samsung), aba('texto')],
   ['samsung-autorizar', com('tv:s', { ...samsung, situacao: 'autorizar' }), aba('controle')],
-  ['samsung-recusada', com('tv:s', { ...samsung, situacao: 'negado', recado: SAMSUNG.recusou }), aba('controle')],
-  ['samsung-antiga', com('tv:s', { ...samsung, situacao: 'negado', recado: SAMSUNG.antiga }), aba('controle')],
+  ['samsung-recusada', com('tv:s', { ...samsung, situacao: 'negado', recado: PROGRAMA.recusou }), aba('controle')],
+  ['samsung-antiga', com('tv:s', { ...samsung, situacao: 'negado', recado: PROGRAMA.antiga }), aba('controle')],
   ['samsung-nao-ligou', com('tv:s', { ...samsung, situacao: 'desligada', alerta: 'A TV não ligou. Ligue pelo controle dela desta vez e procure, nas configurações de rede da TV, a opção de ligar pelo celular. Sinais enviados: 312. Ela respondeu dormindo: sim.' }), aba('controle')],
   ['ar-lg', com('ar:l', arLG), aba('controle')],
   ['ar-lg-original', com('ar:l', arLG, 'original'), aba('controle')],
@@ -103,6 +110,9 @@ const CONTROLE = [
   ['emissor', TV, folha('emissor')],
   ['voz', TV, folha('voz')],
   ['ajustes', TV, folha('ajustes')],
+  ['ajustes-fora-endereco', TV, folha('ajustes') + ";$('verFora').click()"],
+  ...PROGRAMA.fora.map((m, i) => ['ajustes-fora-erro' + (i + 1), { ...TV, fora: 'http://100.64.0.10:8770/' }, folha('ajustes') +
+    `;$('pFora').textContent=${JSON.stringify(m)};$('pFora').hidden=$('trocaFora').hidden=false`]),
 ];
 
 // ------------------------------------------------------------------ dados inventados: Internet de Casa

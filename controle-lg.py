@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.24"
+VERSAO = "1.25"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -58,6 +58,8 @@ PORTA_EMISSOR = int(os.environ.get("CONTROLE_EMISSOR", "8767"))
 ARQ_EMISSOR = os.path.join(PASTA, "emissor.json")
 NO_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
 PORTA_INTERNET = int(os.environ.get("INTERNET_PORTA", "8770"))
+PORTA_FORA = 8770
+REDE_TAILSCALE = ipaddress.ip_network(os.environ.get("CONTROLE_TAILSCALE", "100.64.0.0/10"))
 
 BOTOES = set(
     "LEFT RIGHT UP DOWN ENTER BACK EXIT HOME MENU INFO GUIDE LIST DASH MUTE "
@@ -532,6 +534,7 @@ class Config:
             # Ate a 1.20 o sinal ia longo demais e nenhum codigo funcionava: volta ao primeiro.
             if x.get("sinal") != "curto":
                 x.update(codigos=0, sinal="curto")
+        self.fora = d.get("fora") or ""     # endereco, no Tailscale, do celular que vigia a internet
         self.casa = d.get("casa") or ""     # casa mostrada na lista de aparelhos
         self.ajustes = dict(AJUSTES_PADRAO, **(d.get("ajustes") or {}))
         self.ajustes.pop("blocos", None)    # ate a 1.10 dava para montar os paineis
@@ -548,7 +551,7 @@ class Config:
                 json.dump({"tvs": self.tvs, "ativo": self.ativo, "lg": self.lg,
                            "hisense": self.hs, "ares": self.ares, "casa": self.casa,
                            "emissores": self.emissores, "infra": self.infra,
-                           "ajustes": self.ajustes},
+                           "fora": self.fora, "ajustes": self.ajustes},
                           f, ensure_ascii=False, indent=1)
             os.replace(tmp, ARQ_CONFIG)
 
@@ -3005,6 +3008,7 @@ class Gerente:
             "lg": bool(self.cfg.lg.get("token")), "hs": bool(self.cfg.hs.get("token")),
             "ajustes": self.cfg.ajustes,
             "internet": PORTA_INTERNET if arquivo_internet() else 0,
+            "fora": self.cfg.fora,
         }
 
 
@@ -3806,6 +3810,7 @@ ol{margin:0;padding-left:22px;display:grid;gap:8px;font-size:16px}
 #fala.ouve{background:var(--verm);animation:pulsa 1.2s ease-in-out infinite}@keyframes pulsa{50%{box-shadow:0 0 0 14px rgba(255,97,87,.22)}}
 .ini #sit::before,.ini #seta{display:none}.ini #troca{cursor:default}#v-aparelhos #fTxt{min-height:0}#v-aparelhos #fTxt:empty{display:none}
 #fSit{text-align:center;color:var(--txt2)}#fTxt{text-align:center;font-size:20px;min-height:54px;overflow-wrap:anywhere}
+#semTV{display:flex;align-items:center;gap:12px;border:1px solid var(--linha);border-radius:14px;padding:4px 5px 4px 14px;margin:0 0 4px;font-size:14px;line-height:18px;flex:none}#semTV[hidden]{display:none}#semTV p{flex:1;min-width:0}#semTV b,#semTV span{display:block}#semTV b{font-size:15px}#semTV span{color:var(--txt2)}#semTV span:empty{display:none}#semTV button{flex:none;height:40px;min-height:0;padding:0 14px;font-size:14px}
 #alerta{background:#3d2a1a;color:#ffd9b0;border-radius:14px;padding:12px 14px;font-size:15px;margin:0 0 10px}
 #v-luz button svg{display:block;margin:auto}.tinta{padding:0;display:grid;place-items:center}.tinta i{display:block;width:30px;height:30px;border-radius:50%}
 .bolas{display:flex;gap:10px}
@@ -3899,6 +3904,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 </header>
 
 <main>
+<div id="semTV" role="status" hidden><p><b id="semT"></b><span id="semP"></span></p><button id="semTenta">Tentar</button></div>
 <p id="alerta" role="alert" hidden></p>
 <section id="v-espera" class="meio" hidden>
 <h1 id="cT"></h1><p id="cP" class="dica"></p>
@@ -4096,7 +4102,9 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
 <h2>Atualização</h2><p class="dica" id="pVer"></p><button id="atualiza" class="pri">Atualizar o controle</button>
 <button id="arqB">Atualizar com um arquivo</button><input type="file" id="arq" hidden>
-<div id="netB" class="lista" hidden><h2>Internet de Casa</h2><button id="abreNet">Abrir a Internet de Casa</button></div>
+<div id="netB" class="lista" hidden><h2>Internet de Casa</h2><button id="abreNet">Abrir a Internet de Casa</button><button id="verFora">Ver de fora de casa</button><p id="pFora" class="dica" role="alert" hidden></p>
+<form id="fFora" class="lista" hidden><label for="foraI" class="dica">Endereço que aparece na Internet de Casa do celular que fica em casa. Começa com 100.</label><input type="text" id="foraI" inputmode="url" autocapitalize="none" autocomplete="off" placeholder="100.64.0.10:8770"><button class="pri" id="bFora">Salvar e abrir</button></form>
+<button id="trocaFora" hidden>Trocar o endereço</button></div>
 <h2>Fechar</h2><button id="fecha">Fechar tudo</button><p class="dica" id="pFecha"></p>
 </section>
 </main>
@@ -4115,7 +4123,10 @@ let est=null,aba='controle',folha='aparelhos',antesAj='',tAv,parado=false,editan
 const marcas={};
 const mudou=(k,v)=>{const j=JSON.stringify(v);if(marcas[k]===j)return false;marcas[k]=j;return true};
 function avisa(t){const a=$('aviso');a.textContent=t;a.classList.add('v');clearTimeout(tAv);tAv=setTimeout(()=>a.classList.remove('v'),3600)}
+/* desligada, a TV mostra o controle do mesmo jeito; os botoes so avisam e nada sai para a rede */
+const A_VISTA=['conectada','desligada','conectando'],SO_LIGADA=['botao','mover','rolar','clique','app','entrada','canal','texto','apagar','confirmar'];
 async function manda(c,d){
+  if(SO_LIGADA.includes(c)&&est&&est.tv&&est.tv.situacao!=='conectada'){avisa(est.tv.situacao==='conectando'?'Ainda conectando. Tente de novo em instantes.':est.tv.energia===false?'O Roku está desconectado.':'A TV está desconectada. Toque no botão vermelho para ligar.');return false}
   try{const r=await fetch('/api/'+c,{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify(d||{})});
     const j=await r.json();if(!r.ok)avisa(j.erro);else if(j.aviso)avisa(j.aviso);return r.ok}
   catch(e){avisa('O programa parou. Abra o Termux e digite: controle');return false}}
@@ -4173,7 +4184,7 @@ function linha(...x){const d=document.createElement('div');d.className='linha';d
 const ajusta=d=>manda('ajustes',d).then(le);
 
 /* voltar: um passo de cada vez, pela seta ou pelo botao do celular */
-const emAba=()=>!folha&&aba!=='controle'&&!!est.tv&&est.tv.situacao==='conectada';
+const emAba=()=>!folha&&aba!=='controle'&&!!est.tv&&A_VISTA.includes(est.tv.situacao);
 const noInicio=()=>folha==='aparelhos'||!est||!est.aparelhos.length;
 function volta(){if(noInicio())return;if(folha==='ajustes')ir(antesAj);else if(folha==='voz')ir('');else if(folha)ir('aparelhos');else if(emAba()){aba='controle';pinta();topo();$('paineis').scrollLeft=ondePainel}else ir('aparelhos')}
 let ignora=false;
@@ -4202,7 +4213,7 @@ $('modelo').onclick=async()=>{vibra();const m=original()?'':'original',id=est.at
 function topo(){document.querySelector('main').scrollTop=alturas[remNaTela()]||0}
 let alturas={};try{alturas=JSON.parse(localStorage.getItem('alturas'))||{}}catch(e){}
 document.querySelector('main').addEventListener('scroll',e=>{const r=remNaTela();if(!r)return;alturas[r]=e.target.scrollTop;try{localStorage.setItem('alturas',JSON.stringify(alturas))}catch(e){}},{passive:true});
-$('cTentar').onclick=()=>manda('tentar').then(le);
+$('cTentar').onclick=$('semTenta').onclick=()=>manda('tentar').then(le);
 $('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
 $('busca').onclick=()=>manda('procurar',{completa:true}).then(le);
 $('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
@@ -4239,6 +4250,15 @@ $('cGrande').onclick=()=>ajusta({grande:!est.ajustes.grande});$('cVibrar').oncli
 for(const[k,h,n]of[['areia','#f3f1ec','Areia'],['azul','#8ab8ff','Azul'],['verde','#7fd6a8','Verde'],['laranja','#ffb27a','Laranja'],['rosa','#ff9fc0','Rosa']]){const b=document.createElement('button');b.style.background=h;b.dataset.cor=k;b.setAttribute('aria-label','Cor '+n);b.onclick=()=>ajusta({cor:k});$('cores').append(b)}
 $('atualiza').onclick=async()=>{$('atualiza').disabled=true;await manda('atualizar');$('atualiza').disabled=false};
 $('arqB').onclick=()=>$('arq').click();
+/* de fora de casa: confere antes, porque a pagina que nao abre nao explica nada */
+async function abreFora(endereco){const B=[$('verFora'),$('bFora')],p=$('pFora');B.forEach(b=>b.disabled=true);$('trocaFora').hidden=true;p.hidden=false;p.textContent='Chamando o celular que fica em casa…';
+  let erro='O programa parou. Abra o Termux e digite: controle';
+  try{const r=await fetch('/api/fora',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify(endereco==null?{}:{endereco})});erro=r.ok?'':(await r.json()).erro}catch(e){}
+  await le();B.forEach(b=>b.disabled=false);if(endereco!=null&&est.fora)$('fFora').hidden=true;
+  p.textContent=erro;p.hidden=!erro;$('trocaFora').hidden=!erro||!est.fora||!$('fFora').hidden;if(erro)p.scrollIntoView({block:'nearest'});else location.href=est.fora}
+const pedeFora=()=>{$('pFora').hidden=$('trocaFora').hidden=true;$('fFora').hidden=false;$('foraI').value=est.fora;$('fFora').scrollIntoView({block:'nearest'});$('foraI').focus()};
+$('verFora').onclick=()=>{vibra();est.fora?abreFora():pedeFora()};$('trocaFora').onclick=()=>{vibra();pedeFora()};
+$('fFora').onsubmit=e=>{e.preventDefault();const v=$('foraI').value.trim();if(!v){avisa('Digite o endereço.');$('foraI').focus();return}abreFora(v)};
 $('abreNet').onclick=async()=>{$('abreNet').disabled=true;const ok=await manda('internet');$('abreNet').disabled=false;if(ok)location.href='http://127.0.0.1:'+est.internet+'/'};
 let tFe,fechei=false;const naoFecha=()=>{clearTimeout(tFe);tFe=0;$('fecha').textContent='Fechar tudo';$('fecha').classList.remove('certeza')};
 $('fecha').onclick=async()=>{if(!tFe){$('fecha').textContent='Toque de novo para fechar';$('fecha').classList.add('certeza');tFe=setTimeout(naoFecha,5000);return}
@@ -4264,7 +4284,7 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
   $('alerta').textContent=t.alerta||'';$('alerta').hidden=!t.alerta;
   if(mudou('apps',[t.apps,t.entradas,est.ajustes.favoritos])){const F=favs().map(a=>a.nome);
     $('lApp').replaceChildren(...t.apps.map(a=>{const tem=F.includes(a.nome);return linha(bt(a.nome,abre(a)),bi('est',tem?'Tirar dos atalhos: '+a.nome:'Pôr nos atalhos: '+a.nome,()=>estrelas(tem?F.filter(n=>n!==a.nome):[...F,a.nome]),tem))}));
-    if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps.';
+    if(!t.apps.length)$('lApp').textContent='A TV ainda não enviou a lista de apps. Ela aparece quando a TV conectar.';
     $('lEnt').replaceChildren(...(rk?[]:[bt('TV ao vivo',()=>manda('app',{id:'com.webos.app.livetv'}))]),...t.entradas.map(e=>bt(e.nome,()=>manda('entrada',{id:e.id}),e.ligada?'Conectado':'')));
     const T=[...favs().map(a=>{const b=bt(a.nome,abre(a),'',rk?'tile rk':'tile');b.setAttribute('aria-label',a.nome);if(a.cor)b.style.background=a.cor;
       if(a.icone){const g=new Image();g.alt='';g.draggable=false;g.onerror=()=>g.remove();g.src='/api/icone?tv='+encodeURIComponent(est.ativo.slice(3))+'&app='+encodeURIComponent(a.id);b.append(g)}return b}),bt('Todos',()=>{aba='apps';folha='';pinta();topo();if(!$('hEnt').hidden)$('hApp').scrollIntoView()},'','tile')];
@@ -4412,8 +4432,8 @@ const TX={
  conectando:['Conectando','Falando com a TV.'],
  autorizar:['Autorize na TV','Apareceu um pedido de conexão na tela da TV. Aceite usando o controle dela. Isso só acontece na primeira vez.'],
  negado:['A TV recusou a conexão','Toque em “Tentar de novo” e aceite o pedido que aparecer na tela da TV.'],
- desligada:['TV desligada ou fora do Wi-Fi','Toque no botão vermelho para ligar. Se não funcionar, ligue pelo botão da TV e o controle conecta sozinho.'],
- semRoku:['Roku fora do Wi-Fi','Confira se ele está ligado na tomada e se o celular está no mesmo Wi-Fi que ele. A conexão volta sozinha.'],
+ desligada:['TV desconectada','Ligue no botão vermelho.'],
+ semRoku:['Roku desconectado','Confira a tomada e o Wi-Fi dele.'],
  ar:['Lendo o ar-condicionado','Leva alguns segundos.'],arErro:['Não consegui falar com o ar','']};
 function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle',...REMS,'numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
@@ -4429,7 +4449,8 @@ function pinta(){if(!est||parado)return;
   const ini=['aparelhos','adicionar','editar','conta','hisense','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle de Casa';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
-  if(!v){if(s==='conectada')v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=(k==='desligada'&&est.tv.marca==='roku'&&!est.tv.energia?TX.semRoku:TX[k])||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?est.tv.recado||recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','desligada','arErro'].includes(k)}}
+  if(!v){if(A_VISTA.includes(s))v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=TX[k]||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?est.tv.recado||recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','arErro'].includes(k)}}
+  const sem=!folha&&s==='desligada',tx=est.tv&&est.tv.energia===false?TX.semRoku:TX.desligada;$('semTV').hidden=!sem;if(sem){$('semT').textContent=tx[0];$('semP').textContent=est.tv.alerta?'':tx[1]}
   const org=original(),era=remNaTela();if(org&&v==='numeros')v=aba='controle';if(org&&(v==='controle'||v==='ar'))v=org;
   const tem=!!d&&d.modelo!=null&&(v==='controle'||v==='ar'||REMS.includes(v));$('modelo').hidden=!tem;
   if(tem&&mudou('modelo',[org,est.tipo])){$('modelo').querySelector('use').setAttribute('href',org?'#i-roda':'#i-teclas');$('modelo').setAttribute('aria-label',org?'Trocar para o controle simples':'Trocar para o controle igual ao '+(est.tipo==='ar'?'do ar':'da TV'))}
@@ -4438,12 +4459,16 @@ function pinta(){if(!est||parado)return;
   /* o comodo so aparece se couber e se o nome ja nao disser */
   if(d&&d.comodo&&!ini){const so=$('sit').textContent;if(!d.nome.toLowerCase().includes(d.comodo.toLowerCase())){$('sit').textContent=d.comodo+' · '+so;if($('sit').scrollWidth>$('sit').clientWidth)$('sit').textContent=so}}
   $('nav').querySelector('[data-aba=numeros]').hidden=!!org;$('nav').classList.toggle('tres',!!org);
-  mostra(v);$('nav').hidden=s!=='conectada'||!!folha;if(remNaTela()!==era)topo();
+  mostra(v);$('nav').hidden=!A_VISTA.includes(s)||!!folha;if(remNaTela()!==era)topo();
   $$('nav button').forEach(b=>b.dataset.aba===(REMS.includes(v)?'controle':v)?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))}
+/* o programa so conhece os apps com a TV ligada: guarda os ultimos para o controle aparecer completo sem ela */
+function lembraApps(){const t=est.tv,k='apps:'+est.ativo;if(!t||!A_VISTA.includes(t.situacao))return;
+  try{if(t.apps.length){if(mudou('lembra',[k,t.apps,t.entradas]))localStorage.setItem(k,JSON.stringify([t.apps,t.entradas]))}
+    else{const g=JSON.parse(localStorage.getItem(k));if(g){t.apps=g[0];if(!t.entradas.length)t.entradas=g[1]}}}catch(e){}}
 async function le(){try{const n=await(await fetch('/api/estado')).json();if(est&&n.versao!==est.versao){location.reload();return}
-    est=n;if(parado){parado=fechei=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
+    est=n;lembraApps();if(parado){parado=fechei=false;$('v-espera').querySelector('[data-ir]').hidden=false}pinta()}
   catch(e){parado=true;document.body.classList.remove('on');$('sit').textContent='Programa parado';$('cT').textContent=fechei?'Tudo fechado':'O programa parou';$('cP').textContent=(fechei?'Para usar de novo, abra':'Abra')+' o Termux, digite controle e toque em Enter.';
-    $('nav').hidden=$('energia').hidden=$('modelo').hidden=$('mic').hidden=$('engrenagem').hidden=$('cTentar').hidden=true;$('v-espera').querySelector('[data-ir]').hidden=true;mostra('espera')}}
+    $('semTV').hidden=$('nav').hidden=$('energia').hidden=$('modelo').hidden=$('mic').hidden=$('engrenagem').hidden=$('cTentar').hidden=true;$('v-espera').querySelector('[data-ir]').hidden=true;mostra('espera')}}
 let tm;(async function laco(){clearTimeout(tm);if(!document.hidden)await le();tm=setTimeout(laco,1000)})();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)le()});
 </script>
@@ -4639,6 +4664,11 @@ class Pedido(BaseHTTPRequestHandler):
             elif c == "internet":
                 if not abrir_internet() or not esperar(internet_aberta, 8):
                     raise Falha("Não consegui abrir a Internet de Casa.")
+            elif c == "fora":
+                if d.get("endereco") is not None:
+                    g.cfg.fora = endereco_de_fora(texto_de(d, "endereco"))
+                    g.cfg.salvar()
+                chamar_de_fora(g.cfg.fora)
             elif c == "fechar_tudo":
                 fechar_internet()
                 self.server.fechando_tudo = True
@@ -4733,6 +4763,61 @@ def abrir_internet():
     if not internet_aberta():
         rodar_comando(sys.executable, arquivo, "--sem-abrir")
     return True
+
+
+def tailscale_ligado():
+    """Este celular esta na rede privada do Tailscale? So olha o tunel: o 4G tambem usa a faixa 100.64."""
+    try:
+        import fcntl                # nao existe no Windows
+    except ImportError:
+        return None
+    for n in range(5):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                r = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", b"tun%d" % n))
+            except OSError:
+                continue
+        if ipaddress.ip_address(r[20:24]) in REDE_TAILSCALE:
+            return True
+    return False
+
+
+def endereco_de_fora(texto):
+    """Aceita o endereco colado inteiro, como aparece no celular que vigia."""
+    m = re.fullmatch(r"(?:http://)?(\d+\.\d+\.\d+\.\d+)(?::(\d{1,5}))?/?", texto.strip())
+    try:
+        if m and ipaddress.ip_address(m.group(1)) in REDE_TAILSCALE and 0 < int(m.group(2) or PORTA_FORA) < 65536:
+            return "http://%s:%s/" % (m.group(1), m.group(2) or PORTA_FORA)
+    except ValueError:
+        pass
+    raise Falha("Esse endereço não parece certo. Ele começa com 100 e aparece na Internet de Casa do celular que fica em casa.")
+
+
+OUTRA_COISA = "Nesse endereço não está a Internet de Casa. Confira o endereço."
+FORA_DESLIGADO = "O Tailscale está desligado neste celular. Abra o aplicativo dele, ligue e tente de novo."
+FORA_FECHADA = ("O celular que fica em casa está conectado, mas a Internet de Casa está fechada nele. "
+                "Nele, abra o Termux e digite: internet")
+FORA_MUDO = ("O celular que fica em casa não respondeu. Confira se ele está ligado, carregando, no Wi-Fi e com o "
+             "Tailscale conectado. Se ele reiniciou, abra de novo nele o Tailscale e o Termux.")
+
+
+def chamar_de_fora(url):
+    """Ve se o celular que fica em casa atende. Se nao, diz de que lado esta o problema."""
+    if not url:
+        raise Falha("Falta o endereço do celular que fica em casa.")
+    ligado = tailscale_ligado()
+    recusou = False
+    try:
+        # O primeiro contato pelo Tailscale pode demorar; sem ele, nao adianta esperar.
+        with urllib.request.urlopen(url, timeout=4 if ligado is False else 10) as r:
+            if "Internet de Casa" in r.read(500000).decode("utf-8", "replace"):
+                return
+        raise Falha(OUTRA_COISA)
+    except urllib.error.HTTPError:
+        raise Falha(OUTRA_COISA)
+    except (OSError, ValueError) as e:
+        recusou = isinstance(getattr(e, "reason", e), ConnectionRefusedError)
+    raise Falha(FORA_DESLIGADO if ligado is False else FORA_FECHADA if recusou else FORA_MUDO)
 
 
 def fechar_internet():
