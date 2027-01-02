@@ -45,7 +45,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.27"
+VERSAO = "1.28"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -4533,13 +4533,13 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
  padding:18px 16px 26px;border-radius:18px 18px 30px 30px;background:linear-gradient(90deg,#ffffff2e 0,#0000 3%,#0000 93%,#ffffff24 97.500%,#0000),repeating-linear-gradient(90deg,#ffffff05 0 1px,#0000 1px 3px,#0000000f 3px 4px),linear-gradient(#333437,#222326 30%,#1a1b1d 70%,#242528);box-shadow:inset 0 1px 1px #ffffff40,inset 0 0 0 1px #0b0b0c,0 10px 24px #0008}
 .rLg button{border-radius:9px;font-weight:700}.rLg .col{border-radius:10px!important}.rLg .mini{font-size:12px;letter-spacing:-.03em}
 .rLg .ponta{align-items:center}.rLg .ponta .br{position:static;margin:-18px auto 0 12px}
-.rem.rLg #oPw{background:radial-gradient(circle at 40% 28%,#f9c596,#ee9a5f 48%,#cf6a33);color:#fff;box-shadow:0 0 0 2px #17181a,0 2px 4px #000a}
+.rem.rLg #oPw{background:radial-gradient(circle at 40% 28%,#f0685c,#d5342d 48%,#a8211d);color:#fff;box-shadow:0 0 0 2px #17181a,0 2px 4px #000a}
 .rem.rLg #oTv{width:calc(44px*var(--k));min-height:calc(44px*var(--k));background:radial-gradient(circle at 42% 26%,#5a5d63,#303338 60%,#1d1f22);font-size:14px}
 .rLg .fina button{min-height:calc(44px*var(--k))}.rem.rLg .dig button{font-size:29px}.rLg .dig b{display:inline-block;transform:scaleX(1.220);font-weight:600}.rem.rLg .dig .pal{font-size:16px;letter-spacing:-.02em}
 .lista1{display:grid;justify-items:center;gap:3px}.lista1::before{content:"";width:22px;height:3px;background:currentColor;border-radius:1px}
 .ok1{display:grid;justify-items:center;gap:3px;font-size:18px;line-height:1}.ok1::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;border:3px solid #212429;box-shadow:0 0 0 2px currentColor;box-sizing:content-box}
 .rLg .col svg{width:32px;height:32px;stroke-width:2.600;color:#b9bdc3}.rem.rLg .col span{font-weight:700;font-size:15px;color:#eef1f4}.rLg .col big{font-size:21px;line-height:1}
-.rem.rLg .mkL{background:linear-gradient(#fbf3c8,#f0e2a4);color:#d5302c}.rem.rLg .mkA{color:#17191c}.rem.rLg .mkC{background:linear-gradient(#e3ebf1,#c3ced8);border:4px solid #1a1c20;color:#111315}
+.rem.rLg .mkL{background:linear-gradient(#ffffff,#eceef0);color:#d5302c}.rem.rLg .mkA{color:#17191c}.rem.rLg .mkC{background:linear-gradient(#ffffff,#e6e9ec);border:4px solid #1a1c20;color:#111315}
 .rem.rLg .seta button,.rem.rLg .meia>button{font-size:15px}.rLg .seta svg{width:34px;height:34px}.rLg .seta{padding:2px 0}.rLg .cores4 button{background:linear-gradient(#ffffff38,#0000 30%,#0000 75%,#0003),var(--c)}.rLg .cores4 svg{fill:#fffc}
 .rLg .marca{color:#a4a7ac;margin-top:16px}.rLg .marca svg{width:84px;height:38px}
 /* Roku */
@@ -4565,7 +4565,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 .rem.claroR button[aria-pressed=true]:not(.mudoB){box-shadow:var(--ts),inset 0 0 0 3px #17875a;color:#0c6642}
 .claroR .visor{border-radius:4px;color:#151b16}.claroR .visor.ed{background:#dfe6b8}
 /* ar LG */
-.rAl{--tk:linear-gradient(#eef1f3,#dfe4e7 60%,#d3d9dd);--ts:0 0 0 1.500px #857f6c,0 0 0 3px #fff9,inset 0 1px 1px #fff,inset 0 -2px 3px #0000001f;
+.rAl{--tk:linear-gradient(#eef1f3,#dfe4e7 60%,#d3d9dd);--ts:0 0 0 1.500px #8b9097,0 0 0 3px #fff9,inset 0 1px 1px #fff,inset 0 -2px 3px #0000001f;
  gap:14px;padding:22px 20px 24px;border-radius:14px 14px 26px 26px;background:linear-gradient(90deg,#c9ccd6 0,#f0f1f4 4%,#f0f1f4 95%,#cfd2d8),#eef0f3;box-shadow:inset 0 0 0 1px #fff,inset 0 2px 2px #fff,inset 0 -3px 5px #0003,0 10px 24px #0008}
 .rAl .lcd{padding:12px;border-radius:12px;background:#e9ebef;box-shadow:inset 0 2px 4px #0003,inset 0 0 0 1px #cfd3d9,0 1px 0 #fff}.rAl .visor{background:linear-gradient(160deg,#aebcb6,#c3d0ca 55%,#b6c3bd);box-shadow:inset 2px 3px 4px #0007}
 .rAl .l{gap:14px 18px}.rem.rAl .dd button{min-height:calc(54px*var(--k));border-radius:7px;font-size:13px}.rem.rAl .dd .ladoE{border-radius:28px 7px 7px 28px}.rem.rAl .dd .ladoD{border-radius:7px 28px 28px 7px}
@@ -4574,14 +4574,14 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 .rAl .setup{border:1.500px solid #6b727b;border-radius:3px;padding:20px 9px 12px;margin:4px -8px 0}.rAl .setup>b{background:#f0f1f4;color:#3d444d;font-size:15px;font-weight:700;top:-11px}.rAl .setup .l{gap:14px 12px}
 .rAl .marca{margin-top:10px;color:#454c55}.rAl .marca svg{width:100px;height:46px}
 /* ar Hisense */
-.rHs{--tk:radial-gradient(circle at 40% 28%,#fdfcf8,#f1efe8 70%,#e7e4da);--ts:0 0 0 1.500px #b7ab90,0 1px 2px 1px #0002,inset 0 1px 1px #fff;
- gap:15px;padding:38px 22px 34px;border-radius:84px 84px 76px 76px/70px 70px 76px 76px;background:linear-gradient(90deg,#d6d5dc,#f6f6f9 5%,#f6f6f9 94%,#d9d8de),#f4f4f7;box-shadow:inset 0 0 0 3px #fff,inset 0 0 0 5px #dcd7c9,inset 0 -6px 10px #0002,0 10px 24px #0008}
+.rHs{--tk:radial-gradient(circle at 40% 28%,#ffffff,#f2f3f5 70%,#e3e5e9);--ts:0 0 0 1.500px #adb1b8,0 1px 2px 1px #0002,inset 0 1px 1px #fff;
+ gap:15px;padding:38px 22px 34px;border-radius:84px 84px 76px 76px/70px 70px 76px 76px;background:linear-gradient(90deg,#d6d5dc,#f6f6f9 5%,#f6f6f9 94%,#d9d8de),#f4f4f7;box-shadow:inset 0 0 0 3px #fff,inset 0 0 0 5px #dcdee3,inset 0 -6px 10px #0002,0 10px 24px #0008}
 .rHs .lcd{margin:0 14px;padding:11px;border-radius:9px;background:linear-gradient(135deg,#8b93a2,#656d7c 45%,#7b8392)}.rHs .visor{background:linear-gradient(#93a08f,#a5b2a1);box-shadow:inset 0 2px 4px #0006;padding:8px 10px}
 .rHs .visor b{font-size:42px}.rHs .visor div,.rHs .visor .vm span,.rHs .visor p{font-size:13px}
-.rHs .disco{background:linear-gradient(45deg,#0000 calc(50% - .8px),#b7ab90 calc(50% - .8px) calc(50% + .8px),#0000 calc(50% + .8px)),linear-gradient(-45deg,#0000 calc(50% - .8px),#b7ab90 calc(50% - .8px) calc(50% + .8px),#0000 calc(50% + .8px)),radial-gradient(circle at 45% 35%,#fdfcf8,#f0eee6)!important;box-shadow:0 0 0 2px #b7ab90,0 0 0 8px #b3b8c2,0 0 0 9px #e8eaee,0 2px 6px 9px #0003!important}
+.rHs .disco{background:linear-gradient(45deg,#0000 calc(50% - .8px),#adb1b8 calc(50% - .8px) calc(50% + .8px),#0000 calc(50% + .8px)),linear-gradient(-45deg,#0000 calc(50% - .8px),#adb1b8 calc(50% - .8px) calc(50% + .8px),#0000 calc(50% + .8px)),radial-gradient(circle at 45% 35%,#ffffff,#f1f2f4)!important;box-shadow:0 0 0 2px #adb1b8,0 0 0 8px #b3b8c2,0 0 0 9px #e8eaee,0 2px 6px 9px #0003!important}
 .rHs .disco button{background:none;box-shadow:none}.rHs .disco button:active,.rHs .disco button.ap{background:#00000014;filter:none}.rem.rHs .disco button[aria-pressed=true]{box-shadow:none;color:#0c7a4e}
-.rem.rHs .disco .miolo{background:radial-gradient(circle at 45% 35%,#fdfcf8,#efede5);color:#ea4a31;box-shadow:0 0 0 2px #b7ab90,0 0 0 6px #f4f2ea,0 0 0 7px #cfc6b0}
-.rHs .duplo{display:grid;grid-template-columns:1fr 1fr;width:62%;margin:-8px auto 2px;border-radius:999px;overflow:hidden;background:#f6f5ef;box-shadow:0 0 0 1.500px #b7ab90,0 0 0 4px #fff,0 0 0 5px #ddd6c4}.rHs .duplo button{border-radius:0;background:none;box-shadow:none;min-height:calc(46px*var(--k))}.rHs .duplo button:active,.rHs .duplo button.ap{background:#00000014;filter:none}
+.rem.rHs .disco .miolo{background:radial-gradient(circle at 45% 35%,#ffffff,#eff0f3);color:#ea4a31;box-shadow:0 0 0 2px #adb1b8,0 0 0 6px #f5f6f8,0 0 0 7px #c6c9cf}
+.rHs .duplo{display:grid;grid-template-columns:1fr 1fr;width:62%;margin:-8px auto 2px;border-radius:999px;overflow:hidden;background:#f7f8f9;box-shadow:0 0 0 1.500px #adb1b8,0 0 0 4px #fff,0 0 0 5px #d6d9de}.rHs .duplo button{border-radius:0;background:none;box-shadow:none;min-height:calc(46px*var(--k))}.rHs .duplo button:active,.rHs .duplo button.ap{background:#00000014;filter:none}
 .rem.rHs .duplo button[aria-pressed=true]{box-shadow:none;background:#cfe9dc;color:#0c6642}
 .rHs .pil{gap:12px}.rHs .c2.pil{width:80%;margin:0 auto}.rem.rHs .pil button{border-radius:999px;font-size:13px;min-height:calc(44px*var(--k))}
 .rHs .marca{margin-top:16px;color:#7d838d}.rHs .marca b{font-size:30px;font-weight:800;letter-spacing:-.03em;transform:scaleX(1.080)}
@@ -4751,7 +4751,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div class="l c3 seta ps"><button data-b="GUIDE" aria-label="Guia">GUIDE</button><button data-b="UP" data-rep aria-label="Para cima"><svg><use href="#i-su"/></svg></button><button data-b="LIVE_ZOOM">LIVE<br>ZOOM</button><button data-b="LEFT" data-rep aria-label="Para a esquerda"><svg><use href="#i-se"/></svg></button><button data-b="ENTER"><span class="ok1">OK</span></button><button data-b="RIGHT" data-rep aria-label="Para a direita"><svg><use href="#i-sr"/></svg></button><button data-b="BACK" aria-label="Voltar">BACK</button><button data-b="DOWN" data-rep aria-label="Para baixo"><svg><use href="#i-sd"/></svg></button><button data-b="EXIT" aria-label="Sair">EXIT</button></div>
 <div class="l c3 ps"><button data-b="SAP" aria-label="Idioma do áudio">SAP/✱</button><button data-b="RECORD" aria-label="Gravar">REC/✱</button><button data-b="STOP" aria-label="Parar"><svg><use href="#i-quad"/></svg></button></div>
 <div class="l c4 ps"><button data-b="REWIND" aria-label="Retroceder"><svg><use href="#i-rec"/></svg></button><button data-b="PLAY" aria-label="Tocar"><svg><use href="#i-play"/></svg></button><button data-b="PAUSE" aria-label="Pausar"><svg><use href="#i-pausa"/></svg></button><button data-b="FASTFORWARD" aria-label="Avançar"><svg><use href="#i-ava"/></svg></button></div>
-<div class="l c4 cores4"><button data-b="RED" style="--c:#ef8467" aria-label="Botão vermelho"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.800"/></svg></button><button data-b="GREEN" style="--c:#25a765" aria-label="Botão verde"><svg viewBox="0 0 24 24"><circle cx="8" cy="12" r="1.800"/><circle cx="16" cy="12" r="1.800"/></svg></button><button data-b="YELLOW" style="--c:#eecb2c" aria-label="Botão amarelo"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="1.800"/><circle cx="8" cy="15" r="1.800"/><circle cx="16" cy="15" r="1.800"/></svg></button><button data-b="BLUE" style="--c:#4d9fb0" aria-label="Botão azul"><svg viewBox="0 0 24 24"><circle cx="8" cy="8" r="1.800"/><circle cx="16" cy="8" r="1.800"/><circle cx="8" cy="16" r="1.800"/><circle cx="16" cy="16" r="1.800"/></svg></button></div>
+<div class="l c4 cores4"><button data-b="RED" style="--c:#cf3a35" aria-label="Botão vermelho"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.800"/></svg></button><button data-b="GREEN" style="--c:#1f9e5c" aria-label="Botão verde"><svg viewBox="0 0 24 24"><circle cx="8" cy="12" r="1.800"/><circle cx="16" cy="12" r="1.800"/></svg></button><button data-b="YELLOW" style="--c:#f0c61f" aria-label="Botão amarelo"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="1.800"/><circle cx="8" cy="15" r="1.800"/><circle cx="16" cy="15" r="1.800"/></svg></button><button data-b="BLUE" style="--c:#2f66bd" aria-label="Botão azul"><svg viewBox="0 0 24 24"><circle cx="8" cy="8" r="1.800"/><circle cx="16" cy="8" r="1.800"/><circle cx="8" cy="16" r="1.800"/><circle cx="16" cy="16" r="1.800"/></svg></button></div>
 <div class="marca" aria-hidden="true"><svg><use href="#l-lg"/></svg><small>AKB75375604</small></div>
 </div>
 </section>
