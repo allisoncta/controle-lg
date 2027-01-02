@@ -18,6 +18,7 @@ como o aiowebostv (licenca Apache 2.0).
 """
 
 import base64
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -45,7 +46,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.28"
+VERSAO = "1.29"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -644,6 +645,7 @@ class TV:
                 self.situacao = "conectando"
                 continue
             if not USO.agora():         # ninguem usando: deixa a rede em paz
+                self.situacao = "conectando"    # o que se sabia fica velho: um pedido pelo relogio tem que esperar
                 USO.esperar()
                 falhas = 0
                 self.situacao = "conectando"
@@ -1117,6 +1119,7 @@ class Roku:
                 falhas = 0
                 continue
             if not USO.agora():         # ninguem usando: deixa a rede em paz
+                self.situacao = "conectando"    # o que se sabia fica velho: um pedido pelo relogio tem que esperar
                 USO.esperar()
                 self.situacao = "conectando"
                 falhas = 0
@@ -4884,6 +4887,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div class="topo"><button class="red" id="voltaAj" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ajustes</h1></div>
 <h2>Aparência</h2><div class="bolas" id="cores"></div>
 <button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
+<div id="relB" class="lista"><h2>Relógio</h2><button id="cRel" class="chave">Fazer pedidos pelo relógio</button><p class="dica" id="pRel" role="status"></p></div>
 <h2>Atualização</h2><p class="dica" id="pVer"></p><button id="atualiza" class="pri">Atualizar o controle</button>
 <button id="arqB">Atualizar com um arquivo</button><input type="file" id="arq" hidden>
 <div id="netB" class="lista" hidden><h2>Internet de Casa</h2><button id="abreNet">Abrir a Internet de Casa</button><button id="verFora">Ver de fora de casa</button><p id="pFora" class="dica" role="alert" hidden></p>
@@ -5061,7 +5065,7 @@ $('fFora').onsubmit=e=>{e.preventDefault();const v=$('foraI').value.trim();if(!v
 $('abreNet').onclick=async()=>{$('abreNet').disabled=true;const ok=await manda('internet');$('abreNet').disabled=false;if(ok)location.href='http://127.0.0.1:'+est.internet+'/'};
 let tFe,fechei=false;const naoFecha=()=>{clearTimeout(tFe);tFe=0;$('fecha').textContent='Fechar tudo';$('fecha').classList.remove('certeza')};
 $('fecha').onclick=async()=>{if(!tFe){$('fecha').textContent='Toque de novo para fechar';$('fecha').classList.add('certeza');tFe=setTimeout(naoFecha,5000);return}
-  naoFecha();fechei=await manda('fechar_tudo');if(fechei)setTimeout(le,1200)};
+  naoFecha();fechei=await manda('fechar_tudo');if(fechei){setTimeout(le,1200);if(relLigado())relPede('some').catch(()=>{})}};
 $('arq').onchange=async()=>{const f=$('arq').files[0];$('arq').value='';if(f)await manda('atualizar_arquivo',{codigo:await f.text()})};
 
 const FAV=[/netflix/i,/globoplay/i,/youtube$/i,/prime video/i,/disney/i,/^(hbo )?max$/i,/spotify/i];
@@ -5092,7 +5096,7 @@ function pintaTV(){const t=est.tv,abre=a=>()=>manda('app',{id:a.id}),rk=t.marca=
   const tv=t.externo?'Barra de som':t.volume==null||t.volume<0?'Volume':'Volume '+t.volume;$$('.vol').forEach(e=>e.textContent=tv);
   $$('#rPw,#rDig,#rTv').forEach(b=>b.classList.toggle('vazio',rk&&!t.energia));
   $('mudo').setAttribute('aria-pressed',!!t.mudo);$$('.mudoB').forEach(b=>b.setAttribute('aria-pressed',!!t.mudo))}
-function pintaAjustes(){const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
+function pintaAjustes(){pintaRel();const a=est.ajustes;document.body.dataset.cor=a.cor;document.body.classList.toggle('grande',a.grande);
   $('cGrande').setAttribute('aria-pressed',a.grande);$('cVibrar').setAttribute('aria-pressed',a.vibrar);
   $$('#cores button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cor===a.cor));$('pVer').textContent='Versão '+est.versao+'. Seus ajustes não se perdem.';
   $('netB').hidden=!est.internet;$('pFecha').textContent=(est.internet?'Fecha o Controle de Casa e a Internet de Casa neste celular.':'Fecha o Controle de Casa neste celular.')+(est.hs?' Horários marcados no ar Hisense não funcionam com tudo fechado.':'')}
@@ -5136,6 +5140,20 @@ function escuta(){if(!Rec){fs(semMic);$('cv').focus();return}
 $('mic').onclick=()=>{vibra();if(folha==='voz'){ir('');return}ir('voz');escuta()};
 $('fala').onclick=()=>{vibra();escuta()};
 $('fV').onsubmit=e=>{e.preventDefault();const v=$('cv').value.trim();if(!v){avisa('Escreva o pedido.');return}para();pede(v)};
+
+/* relogio: um aviso com resposta. O relogio espelha o aviso, e a resposta chega ao /avisos.js mesmo com a pagina fechada */
+const temAviso='serviceWorker' in navigator&&!!window.Notification&&Notification.maxActions>0;$('relB').hidden=!temAviso;
+const relLigado=()=>{try{return temAviso&&Notification.permission==='granted'&&localStorage.getItem('relogio')==='1'}catch(e){return false}};
+const REL_SIM='O aviso fica no celular e no relógio. Nele, toque em Mensagem e fale: “liga o ar da sala”. Se você apagar o aviso, abra e feche o controle que ele volta.';
+const relDiz=t=>{$('pRel').textContent=t||(relLigado()?REL_SIM:'Deixa um aviso no relógio para você responder falando, como em uma mensagem.')};
+const relPede=async m=>{await navigator.serviceWorker.register('/avisos.js');(await navigator.serviceWorker.ready).active.postMessage(m)};
+function pintaRel(){if(mudou('rel',relLigado())){$('cRel').setAttribute('aria-pressed',relLigado());relDiz()}}
+$('cRel').onclick=async()=>{vibra();const liga=!relLigado();try{
+    if(liga&&await Notification.requestPermission()!=='granted'){relDiz('As notificações estão bloqueadas. Libere nas permissões do site, no cadeado do navegador.');return}
+    await relPede(liga?'mostra':'some');localStorage.setItem('relogio',liga?'1':'');pintaRel();if(liga)relDiz('Bloqueie a tela do celular agora. O aviso chega ao relógio em 8 segundos.')}
+  catch(e){relDiz('Não consegui criar o aviso neste navegador. Abra o controle no Chrome.')}};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&!parado&&relLigado())relPede('volta').catch(()=>{})});
+if(relLigado())navigator.serviceWorker.register('/avisos.js').catch(()=>{});
 
 /* ar-condicionado */
 const MODOS={COOL:'Frio',HEAT:'Quente',FAN:'Ventilar',AIR_DRY:'Secar',AUTO:'Automático',AIR_CLEAN:'Purificar',ENERGY_SAVING:'Econômico',AROMA:'Aroma'};
@@ -5282,6 +5300,64 @@ ICONE = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
          '<circle cx="64" cy="58" r="14" fill="#f3f1ec"/>'
          '<circle cx="64" cy="31" r="5" fill="#ff6157"/></svg>')
 
+# Fica no navegador e cuida do aviso do relogio. A resposta vira um pedido igual ao do microfone da tela inicial.
+AVISOS = """
+const mostra=(body,silent)=>registration.showNotification('Controle de Casa',{body,silent:!!silent,renotify:!silent,tag:'relogio',
+  icon:'/aviso.png',badge:'/marca.png',lang:'pt-BR',actions:[{action:'falar',type:'text',title:'Falar',placeholder:'Diga um pedido'}]});
+const acha=()=>registration.getNotifications({tag:'relogio'});
+const CONVITE='Responda falando. Exemplo: liga o ar da sala.';
+let vez=0;
+async function pede(texto){
+  /* o pedido pode demorar, como ligar a TV: mostra que chegou */
+  const demora=setTimeout(()=>mostra('Fazendo: '+texto,true),1200),h=new Date();let diz;
+  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},
+      body:JSON.stringify({texto,agora:h.getHours()*60+h.getMinutes(),central:true})});
+    const j=await r.json();diz=r.ok?j.aviso||'Feito':j.erro||'Não deu. Tente de novo.'}
+  catch(e){diz='O programa parou. No celular, abra o Termux e digite: controle'}
+  clearTimeout(demora);await mostra(diz)}
+async function abre(){const c=(await clients.matchAll({type:'window'}))[0];if(c)await c.focus();else await clients.openWindow('/')}
+self.oninstall=()=>self.skipWaiting();
+self.onmessage=e=>{const eu=++vez;
+  if(e.data==='some'){e.waitUntil(acha().then(l=>l.forEach(n=>n.close())));return}
+  /* espera a tela ser bloqueada: com o celular em uso, o aviso pode nao ir para o relogio */
+  e.waitUntil(new Promise(r=>setTimeout(r,8000)).then(async()=>{
+    if(eu===vez&&!(await acha()).length)await mostra(CONVITE)}))};
+self.onnotificationclick=e=>{const t=(e.reply||'').trim().slice(0,300);
+  e.waitUntil(e.action!=='falar'?abre():t?pede(t):mostra('Não ouvi nada. '+CONVITE))};
+"""
+
+
+@functools.lru_cache(None)
+def figura(marca):
+    """O icone do controle em PNG, porque avisos nao aceitam SVG. A marca e so o contorno, em branco."""
+    n = 96 if marca else 144
+
+    def dentro(x, y, a, b, c, d, r):        # 0 a 1: quanto o ponto esta dentro do retangulo redondo
+        dx, dy = max(a + r - x, x - c + r, 0), max(b + r - y, y - d + r, 0)
+        return max(0, min(1, (r - (dx * dx + dy * dy) ** .5) * n / 128 + .5))
+    formas = [((0, 0, 128, 128, 28), (23, 25, 28)), ((42, 16, 86, 112, 20), (56, 61, 68)),
+              ((50, 44, 78, 72, 14), (243, 241, 236)), ((59, 26, 69, 36, 5), (255, 97, 87))]
+    linhas = bytearray()
+    for j in range(n):
+        linhas.append(0)
+        for i in range(n):
+            x, y = (i + .5) * 128 / n, (j + .5) * 128 / n
+            if marca:                       # so a transparencia conta
+                x, y = 64 + (x - 64) * .8, 64 + (y - 64) * .8
+                linhas += bytes((255, 255, 255, int(255 * dentro(x, y, *formas[1][0]) * (1 - dentro(x, y, *formas[2][0])))))
+                continue
+            cor = (0, 0, 0)
+            for f, c in formas:
+                q = dentro(x, y, *f)
+                cor = c if f[0] == 0 else tuple(round(v + (w - v) * q) for v, w in zip(cor, c))
+            linhas += bytes(cor + (int(255 * dentro(x, y, *formas[0][0])),))
+
+    def parte(tipo, dados):
+        return struct.pack(">I", len(dados)) + tipo + dados + struct.pack(">I", zlib.crc32(tipo + dados))
+    return (b"\x89PNG\r\n\x1a\n" + parte(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0))
+            + parte(b"IDAT", zlib.compress(bytes(linhas), 9)) + parte(b"IEND", b""))
+
+
 WEBMANIFESTO = json.dumps({
     "name": "Controle de Casa", "short_name": "Controle de Casa", "start_url": "/",
     "display": "standalone", "background_color": "#17191c", "theme_color": "#17191c",
@@ -5324,7 +5400,7 @@ class Pedido(BaseHTTPRequestHandler):
         pass
 
     def _responder(self, codigo, corpo, tipo="application/json; charset=utf-8"):
-        dados = corpo.encode("utf-8") if isinstance(corpo, str) else json.dumps(corpo).encode()
+        dados = corpo if isinstance(corpo, bytes) else corpo.encode("utf-8") if isinstance(corpo, str) else json.dumps(corpo).encode()
         self.send_response(codigo)
         self.send_header("Content-Type", tipo)
         self.send_header("Content-Length", str(len(dados)))
@@ -5346,6 +5422,10 @@ class Pedido(BaseHTTPRequestHandler):
             self._responder(200, PAGINA, "text/html; charset=utf-8")
         elif rota == "/icone.svg":
             self._responder(200, ICONE, "image/svg+xml")
+        elif rota == "/avisos.js":
+            self._responder(200, AVISOS, "text/javascript; charset=utf-8")
+        elif rota in ("/aviso.png", "/marca.png"):
+            self._responder(200, figura(rota == "/marca.png"), "image/png")
         elif rota == "/manifesto.json":
             self._responder(200, WEBMANIFESTO, "application/manifest+json")
         elif rota == "/api/icone":

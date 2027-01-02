@@ -321,6 +321,20 @@ time.sleep(8)
 ok("nenhuma pergunta com a pagina fechada", tv.consultas == a, tv.consultas - a)
 aberta[0] = True
 
+print("Pedido pelo relogio, com a pagina fechada")
+espera(lambda: sit() == "conectada", 14)
+tv.energia = "standby"
+ok("a TV dorme com a pagina aberta", espera(lambda: sit() == "desligada", 14), sit())
+aberta[0] = False
+time.sleep(0.6)
+c.USO._visto = 0
+time.sleep(5)
+tv.energia = "on"                           # ligaram pelo controle dela
+tv.recebido.clear()
+r = api("falar", texto="aumenta 2 o volume da samsung", central=True)
+ok("nao responde com a situacao velha", espera(lambda: teclas() == ["KEY_VOLUP"] * 2), (r, teclas()))
+aberta[0] = True
+
 print("Recusas")
 tv.chaves.clear()
 g.tv()._recomecar()
