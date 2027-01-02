@@ -89,6 +89,7 @@ const CONTROLE = [
   ['roku-desligado', com('tv:r', { ...roku, situacao: 'desligada' }), aba('controle')],
   ['roku', com('tv:r', roku), aba('controle')],
   ['roku-original', com('tv:r', rokuTV, 'original'), aba('controle')],
+  ['roku-stick-original', com('tv:r', roku, 'original'), aba('controle')],
   ['samsung', com('tv:s', samsung), aba('controle')],
   ['samsung-numeros', com('tv:s', samsung), aba('numeros')],
   ['samsung-apps', com('tv:s', { ...samsung, apps: samsung.apps.slice(0, 3) }), aba('apps')],

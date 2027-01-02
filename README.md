@@ -53,7 +53,7 @@ O token da LG, o acesso da Hisense, a chave do ar Elgin, as TVs e os ajustes fic
 
 ## Créditos
 
-O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense não é oficial e segue o connectlife-api-connector (licença MIT). O acesso ao ar Elgin segue os projetos tinytuya e tuya-local (licença MIT). Parte do desenho do Disney+ vem do custom-brand-icons (licença MIT).
+O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense não é oficial e segue o connectlife-api-connector (licença MIT). O acesso ao ar Elgin segue os projetos tinytuya e tuya-local (licença MIT). Parte do desenho do Disney+ vem do custom-brand-icons (licença MIT) e os logotipos da LG e da Roku vêm do Simple Icons (licença CC0).
 
 # Internet de Casa
 
