@@ -37,29 +37,32 @@ const arLG = { pronto: true, erro: null, ligado: true, modo: 'COOL', modos: ['CO
   vertical: true, lados: false, economia: false, luz: true, horarios: { ligar: { relogio: 1110 }, desligar: { relogio: 1410 } } };
 const arHS = { ...arLG, alvo: 22, ambiente: 27, passo: 1, silencio: true, rapido: false, dormir: true, pelo_celular: true, recado: '',
   paleta: { total: 6, lugar: 3 }, horarios: { ligar: null, desligar: { fim: Date.now() / 1000 + 7200 } } };
+const arEL = { ...arLG, alvo: 23, ambiente: 27, passo: 1, modos: ['COOL', 'AIR_DRY', 'FAN', 'AUTO'], vento: 'AUTO', ventos: ['AUTO', 'SLOW', 'LOW', 'MID', 'HIGH'],
+  vertical: false, lados: null, economia: null, luz: null, dormir: false, visor: true, ion: true, limpeza: null, mofo: null, paleta: null, horarios: {} };
 const aparelhos = [
   { id: 'tv:a', nome: 'TV da Sala de Estar', comodo: 'Sala', casa: 'Casa', marca: '', modelo: '', info: 'TV · 192.168.0.101' },
   { id: 'tv:r', nome: 'Roku do quarto', comodo: 'Quarto', casa: 'Casa', marca: 'roku', modelo: '', info: 'Roku · 192.168.0.102' },
   { id: 'tv:s', nome: 'Samsung 7 Series (50)', comodo: 'Quarto de hóspedes', casa: 'Praia', marca: 'samsung', modelo: null, info: 'Samsung · 192.168.0.103' },
   { id: 'ar:l', nome: 'Ar-condicionado do escritório', comodo: 'Escritório', casa: 'Casa', marca: '', modelo: '', info: 'Ar-condicionado LG' },
   { id: 'ar:h', nome: 'Ar do quarto', comodo: 'Quarto', casa: 'Casa', marca: 'hisense', modelo: '', info: 'Ar-condicionado Hisense' },
+  { id: 'ar:e', nome: 'Ar da sala', comodo: 'Sala', casa: 'Casa de campo', marca: 'elgin', modelo: null, info: 'Ar-condicionado Elgin' },
   { id: 'ir:z', nome: 'Lâmpada da varanda', comodo: 'Varanda', casa: 'Praia', info: 'Lâmpada · infravermelho' },
 ];
 const base = { versao: '9.99', aparelhos, casa: 'Casa', procurando: false, achadas: [{ nome: 'TV da cozinha', ip: '192.168.0.120', marca: '' }, { nome: 'Samsung Crystal UHD 65 da varanda', ip: '192.168.0.121', marca: 'samsung' }, { nome: 'Roku Express', ip: '192.168.0.122', marca: 'roku' }],
-  tv: null, ar: null, ir: null, lg: true, hs: true, internet: 8770, fora: '', ajustes: { favoritos: null, cor: 'coral', grande: false, vibrar: false } };
+  tv: null, ar: null, ir: null, lg: true, hs: true, el: true, internet: 8770, fora: '', ajustes: { favoritos: null, cor: 'coral', grande: false, vibrar: false } };
 function com(id, dados, modelo = '') {
   const tipo = id.slice(0, 2);
   return { ...base, ativo: id, tipo, [tipo]: dados, aparelhos: aparelhos.map(a => a.id === id && a.modelo != null ? { ...a, modelo } : a) };
 }
 // Botoes e recados vem do proprio programa, para o teste nao ficar para tras.
-const PROGRAMA = JSON.parse(pagina('controle-lg.py', 'json.dumps({"botoes":list(m.Samsung.TECLAS),"recusou":m.Samsung.RECUSOU,"antiga":m.Samsung.ANTIGA,"fora":[m.FORA_DESLIGADO,m.FORA_FECHADA,m.FORA_MUDO]})'));
+const PROGRAMA = JSON.parse(pagina('controle-lg.py', 'json.dumps({"botoes":list(m.Samsung.TECLAS),"recusou":m.Samsung.RECUSOU,"antiga":m.Samsung.ANTIGA,"longe":m.EL_LONGE,"duvida":m.EL_DUVIDA,"chave":m.EL_RECUSOU,"fora":[m.FORA_DESLIGADO,m.FORA_FECHADA,m.FORA_MUDO]})'));
 const roku = { ...tvLG, marca: 'roku', volume: null, energia: false, entradas: [],
   botoes: ['UP', 'DOWN', 'LEFT', 'RIGHT', 'ENTER', 'HOME', 'BACK', 'PLAY', 'REWIND', 'FASTFORWARD', 'INFO', 'REPLAY'] };
 const rokuTV = { ...roku, energia: true, botoes: undefined };
 const samsung = { ...tvLG, marca: 'samsung', volume: null, energia: true, recado: '',
   entradas: [{ id: 'KEY_HDMI', nome: 'HDMI', ligada: false }, { id: 'KEY_SOURCE', nome: 'Escolher na tela da TV', ligada: false }],
   botoes: PROGRAMA.botoes };
-const TV = com('tv:a', tvLG), semLogin = { ...TV, lg: false, hs: false };
+const TV = com('tv:a', tvLG), semLogin = { ...TV, lg: false, hs: false, el: false };
 const aba = n => `folha='';aba='${n}';pinta();topo()`, folha = n => `ir('${n}')`;
 const CONTROLE = [
   ['inicio', TV, folha('aparelhos')],
@@ -98,6 +101,9 @@ const CONTROLE = [
   ['ar-hisense-original', com('ar:h', arHS, 'original'), aba('controle')],
   ['ar-lg-desligado', com('ar:l', { ...arLG, ligado: false }), aba('controle')],
   ['ar-erro', com('ar:h', { ...arHS, erro: 'O ar está sem Wi-Fi ou fora da tomada.' }), aba('controle')],
+  ['ar-elgin', com('ar:e', arEL), aba('controle')],
+  ['ar-elgin-desligado', com('ar:e', { ...arEL, ligado: false, limpeza: false, mofo: false }), aba('controle')],
+  ...['longe', 'duvida', 'chave'].map(k => ['ar-elgin-' + k, com('ar:e', { pronto: false, erro: PROGRAMA[k] }), aba('controle')]),
   ['lampada', com('ir:z', { erro: null, codigos: 0, total: 4 }), aba('controle')],
   ['adicionar', TV, folha('adicionar')],
   ['adicionar-procurando', { ...TV, procurando: true, achadas: [] }, folha('adicionar')],
@@ -107,6 +113,9 @@ const CONTROLE = [
   ['conta-lg-conectada', TV, folha('conta')],
   ['hisense', semLogin, folha('hisense')],
   ['hisense-conectada', TV, folha('hisense')],
+  ['elgin', semLogin, folha('elgin')],
+  ['elgin-conectado', TV, folha('elgin')],
+  ['elgin-casa', { ...TV, casa: 'Casa de campo' }, folha('aparelhos')],
   ['emissor', TV, folha('emissor')],
   ['voz', TV, folha('voz')],
   ['ajustes', TV, folha('ajustes')],

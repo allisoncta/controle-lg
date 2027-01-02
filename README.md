@@ -1,6 +1,6 @@
 # Controle de Casa
 
-Controle remoto pelo celular para TVs LG (webOS), Samsung (2016 em diante), Roku e ar-condicionado LG (ThinQ) e Hisense (ConnectLife). Roda no Termux, no Android, em um arquivo só.
+Controle remoto pelo celular para TVs LG (webOS), Samsung (2016 em diante), Roku e ar-condicionado LG (ThinQ), Hisense (ConnectLife) e Elgin (Smart Life). Roda no Termux, no Android, em um arquivo só.
 
 ## Instalar
 
@@ -27,6 +27,16 @@ python controle-lg.py --emissor
 
 Digite no controle o código que aparecer. Para o celular antigo voltar a ser um controle comum, rode `controle --controle`.
 
+## Ar-condicionado Elgin
+
+Funciona com o ar que já está no app Smart Life. O controle fala direto com ele pelo Wi-Fi, então só funciona na casa onde o ar está.
+
+1. Em platform.tuya.com, crie uma conta e um projeto em **Cloud** do tipo Smart Home.
+2. No projeto, abra **Devices**, **Link App Account** e leia o QR code com o Smart Life.
+3. Copie o **Access ID** e o **Access Secret** para a tela **Adicionar ar-condicionado Elgin**.
+
+Os dois códigos servem só para buscar a chave do ar e não ficam guardados. O horário é marcado no próprio Smart Life. Testado até agora só com um ar simulado.
+
 ## O que faz
 
 - Várias TVs, Roku e ares, separados por cômodo e por casa.
@@ -39,11 +49,11 @@ Digite no controle o código que aparecer. Para o celular antigo voltar a ser um
 
 ## Privacidade
 
-O token da LG, o acesso da Hisense, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório. A voz é transformada em texto pelo serviço de voz do navegador.
+O token da LG, o acesso da Hisense, a chave do ar Elgin, as TVs e os ajustes ficam só no celular, em `~/.controle-lg`. Nunca coloque o token neste repositório. A voz é transformada em texto pelo serviço de voz do navegador.
 
 ## Créditos
 
-O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense não é oficial e segue o connectlife-api-connector (licença MIT).
+O registro na TV segue o projeto aiowebostv e o acesso ao ar segue o kit oficial thinqconnect, da LG. Os dois usam a licença Apache 2.0. O acesso ao ar Hisense não é oficial e segue o connectlife-api-connector (licença MIT). O acesso ao ar Elgin segue os projetos tinytuya e tuya-local (licença MIT).
 
 # Internet de Casa
 

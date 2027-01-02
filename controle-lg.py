@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Controle de Casa - controle remoto para TVs LG (webOS), Samsung (Tizen) e Roku, ar-condicionado
-LG (ThinQ) e Hisense (ConnectLife) e lampada por infravermelho.
+LG (ThinQ), Hisense (ConnectLife) e Elgin (Smart Life) e lampada por infravermelho.
 
 Roda no Termux (Android) ou em qualquer computador com Python 3.8 ou mais novo.
 Nao precisa instalar mais nada. A pagina do controle so abre neste aparelho.
@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import ssl
@@ -40,10 +41,11 @@ import urllib.request
 import uuid
 import warnings
 import xml.etree.ElementTree as ElementTree
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.25"
+VERSAO = "1.26"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -2432,6 +2434,653 @@ class ContaHisense:
         self._recados[ident] = recado
 
 
+# ---------------------------------------- Ar-condicionado Elgin (modulo Tuya)
+
+# O ar fala direto com o celular pelo Wi-Fi da casa. A nuvem da Tuya so e usada uma vez,
+# para pegar a chave dele. O protocolo foi mapeado pela comunidade (github.com/jasonacox/tinytuya,
+# licenca MIT) e os numeros das funcoes vem do github.com/make-all/tuya-local (licenca MIT).
+TUYA_NUVENS = (os.environ.get("CONTROLE_TUYA_NUVEM")
+               or "https://openapi.tuyaus.com https://openapi-ueaz.tuyaus.com https://openapi.tuyaeu.com").split()
+PORTA_TUYA = int(os.environ.get("CONTROLE_TUYA", "6668"))
+TUYA_AVISOS = [int(x) for x in os.environ.get("CONTROLE_TUYA_AVISOS", "6666 6667 7000").split()]
+TUYA_ESCUTA = float(os.environ.get("CONTROLE_TUYA_ESCUTA", 7))      # os modulos se anunciam a cada 5 segundos
+TUYA_CHAVE_AVISO = hashlib.md5(b"yGAdlopoPVldABfn").digest()        # igual para todos os aparelhos
+TUYA_VERSOES = ("3.4", "3.5", "3.3")
+EL_MODOS = {"cold": "COOL", "cool": "COOL", "hot": "HEAT", "heat": "HEAT", "wet": "AIR_DRY", "dry": "AIR_DRY",
+            "wind": "FAN", "fan": "FAN", "auto": "AUTO"}
+EL_VENTOS = {"auto": "AUTO", "mute": "SLOW", "low": "LOW", "low_mid": "LOW_MID", "mid": "MID", "middle": "MID",
+             "mid_high": "MID_HIGH", "high": "HIGH", "strength": "POWER", "strong": "POWER", "turbo": "POWER"}
+# funcao -> (numero nos ares iguais a este, nomes que a nuvem usa)
+EL_FUNCOES = {
+    "ligado": ("1", r"switch|power|switch_1"), "alvo": ("2", r"temp_set|set_temp|temperature_set"),
+    "ambiente": ("3", r"temp_current|temp_indoor|indoor_temp|current_temp"), "modo": ("4", r"mode|work_mode"),
+    "vento": ("5", r"windspeed|wind_speed|fan_speed|fan_speed_enum|fan_level"),
+    "visor": ("13", r"light|screen|display|lamp"), "dormir": ("102", r"sleep"),
+    "limpeza": ("103", r"(?:self_?)?clean(?:ing)?"), "mofo": ("104", r".*(?:mou?ld|mildew).*"),
+    "vertical": ("105", r"swing|switch_vertical|swing_vertical|windshake|shake|u_?d_?swing|swing_u_?d"),
+    "ion": ("106", r"health|anion|ion|ionizer|uv"),
+}
+EL_CHAVES = ("vertical", "dormir", "visor", "ion", "limpeza", "mofo")
+EL_PARADO = ("limpeza", "mofo")         # so funcionam com o ar desligado
+EL_FAMILIA = {"102", "103", "104", "105"}       # quem tem estes usa os numeros de costume
+EL_LONGE = ("Não achei o ar neste Wi-Fi. Ele só responde na casa onde está. "
+            "Confira se o celular está no Wi-Fi de lá e se o ar tem energia.")
+EL_DUVIDA = ("Não consegui falar com o ar. Ele só responde na casa onde está. Se você está lá, a chave pode ter "
+             "mudado: na tela inicial, toque em Ar-condicionado Elgin, desconecte e conecte outra vez.")
+EL_RECUSOU = ("O ar recusou a chave. Isso acontece quando ele sai do Smart Life e entra de novo. "
+              "Na tela inicial, toque em Ar-condicionado Elgin, desconecte e conecte outra vez.")
+
+
+def _tabelas_aes():
+    pot, x = [], 1
+    for _ in range(255):
+        pot.append(x)
+        x ^= (x << 1) ^ (0x11B if x & 0x80 else 0)
+    onde = {v: i for i, v in enumerate(pot)}
+    vezes = {n: [0] + [pot[(onde[n] + onde[v]) % 255] for v in range(1, 256)] for n in (2, 3, 9, 11, 13, 14)}
+    troca = []
+    for v in range(256):
+        b = s = pot[-onde[v] % 255] if v else 0
+        for _ in range(4):
+            b = (b << 1 | b >> 7) & 255
+            s ^= b
+        troca.append(s ^ 0x63)
+    return troca, [troca.index(v) for v in range(256)], vezes
+
+
+class AES:
+    """AES de 128 bits, so o que o protocolo da Tuya usa. O Python do Termux nao traz um pronto."""
+    TROCA, VOLTA, VEZES = _tabelas_aes()
+
+    def __init__(self, chave):
+        if len(chave) != 16:
+            raise ValueError("chave com tamanho errado")
+        w, rodada = [list(chave[i:i + 4]) for i in range(0, 16, 4)], 1
+        for i in range(4, 44):
+            t = list(w[-1])
+            if i % 4 == 0:
+                t = [self.TROCA[b] for b in t[1:] + t[:1]]
+                t[0] ^= rodada
+                rodada = self.VEZES[2][rodada]
+            w.append([a ^ b for a, b in zip(w[-4], t)])
+        self._ch = [sum(w[i:i + 4], []) for i in range(0, 44, 4)]
+
+    def _mistura(self, s, fatores):
+        t = [self.VEZES[f] if f > 1 else range(256) for f in fatores]
+        return [t[0][s[c + r]] ^ t[1][s[c + (r + 1) % 4]] ^ t[2][s[c + (r + 2) % 4]] ^ t[3][s[c + (r + 3) % 4]]
+                for c in (0, 4, 8, 12) for r in range(4)]
+
+    def _bloco(self, b):
+        s = [x ^ k for x, k in zip(b, self._ch[0])]
+        for n in range(1, 11):
+            s = [self.TROCA[s[(i + 4 * (i % 4)) % 16]] for i in range(16)]
+            if n < 10:
+                s = self._mistura(s, (2, 3, 1, 1))
+            s = [x ^ k for x, k in zip(s, self._ch[n])]
+        return bytes(s)
+
+    def _desfaz(self, b):
+        s = [x ^ k for x, k in zip(b, self._ch[10])]
+        for n in range(9, -1, -1):
+            s = [self.VOLTA[s[(i - 4 * (i % 4)) % 16]] for i in range(16)]
+            s = [x ^ k for x, k in zip(s, self._ch[n])]
+            if n:
+                s = self._mistura(s, (14, 11, 13, 9))
+        return bytes(s)
+
+    def fechar(self, dados, completa=True):
+        if completa:
+            n = 16 - len(dados) % 16
+            dados += bytes([n]) * n
+        return b"".join(self._bloco(dados[i:i + 16]) for i in range(0, len(dados), 16))
+
+    def abrir(self, dados):
+        if not dados or len(dados) % 16:
+            raise ValueError("mensagem cortada")
+        d = b"".join(self._desfaz(dados[i:i + 16]) for i in range(0, len(dados), 16))
+        n = d[-1]
+        if not 1 <= n <= 16 or d[-n:] != bytes([n]) * n:
+            raise ValueError("chave errada")
+        return d[:-n]
+
+    def gcm(self, iv, dados, junto=b"", abrindo=False):
+        """Modo GCM. Devolve (resultado, selo). O selo vale sobre os dados fechados."""
+        fluxo = b"".join(self._bloco(iv + struct.pack(">I", i + 2)) for i in range((len(dados) + 15) // 16))
+        fora = bytes(a ^ b for a, b in zip(dados, fluxo))
+        fechado = dados if abrindo else fora
+        h, y = int.from_bytes(self._bloco(bytes(16)), "big"), 0
+        tudo = b"".join(x + bytes(-len(x) % 16) for x in (junto, fechado)) \
+            + struct.pack(">QQ", len(junto) * 8, len(fechado) * 8)
+        for i in range(0, len(tudo), 16):
+            x, v, y = y ^ int.from_bytes(tudo[i:i + 16], "big"), h, 0
+            for n in range(127, -1, -1):
+                if x >> n & 1:
+                    y ^= v
+                v = v >> 1 ^ (0xE1 << 120 if v & 1 else 0)
+        selo = y ^ int.from_bytes(self._bloco(iv + b"\0\0\0\1"), "big")
+        return fora, selo.to_bytes(16, "big")
+
+
+def tuya_lacrar(chave, n, cmd, dados):
+    """Mensagem no formato da versao 3.5."""
+    topo = struct.pack(">HIII", 0, n, cmd, len(dados) + 28)
+    iv = os.urandom(12)
+    fechado, selo = AES(chave).gcm(iv, dados, topo)
+    return b"\0\0\x66\x99" + topo + iv + fechado + selo + b"\0\0\x99\x66"
+
+
+def tuya_deslacrar(chave, msg):
+    """O conteudo de uma mensagem 3.5 inteira, ja sem o codigo de resposta: (codigo, conteudo)."""
+    dados, selo = AES(chave).gcm(msg[18:30], msg[30:-20], msg[4:18], abrindo=True)
+    if not hmac.compare_digest(selo, msg[-20:-4]):
+        raise ValueError("chave errada")
+    return (dados[3], dados[4:]) if dados[:3] == b"\0\0\0" and len(dados) >= 4 else (0, dados)
+
+
+def ouvir_tuya(ident, espera):
+    """Espera o anuncio que o modulo faz sozinho na rede. Devolve (ip, versao) ou None."""
+    portas = []
+    try:
+        for p in TUYA_AVISOS:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                s.bind(("", p))
+            except OSError:
+                s.close()
+                continue
+            portas.append(s)
+        try:            # os mais novos so se anunciam quando alguem pergunta
+            pergunta = json.dumps({"from": "app", "ip": meu_ip() or ""}).encode()
+            portas[-1].sendto(tuya_lacrar(TUYA_CHAVE_AVISO, 0, 0x25, pergunta), ("255.255.255.255", TUYA_AVISOS[-1]))
+        except (OSError, IndexError):
+            pass
+        fim = time.time() + espera
+        while portas and time.time() < fim:
+            for s in select.select(portas, [], [], max(0, fim - time.time()))[0]:
+                msg, origem = s.recvfrom(4096)
+                try:
+                    if msg[:4] == b"\0\0\x66\x99":
+                        d = tuya_deslacrar(TUYA_CHAVE_AVISO, msg)[1].rstrip(b"\0")
+                    else:
+                        d = msg[20:-8] if msg[:4] == b"\0\0\x55\xaa" else msg
+                        d = d if d[:1] == b"{" else AES(TUYA_CHAVE_AVISO).abrir(d)
+                    d = json.loads(d)
+                    if d.get("gwId") == ident and ipaddress.ip_address(origem[0]).is_private:
+                        return origem[0], str(d.get("version") or "")
+                except (ValueError, AttributeError, IndexError):
+                    pass
+    except OSError:
+        pass
+    finally:
+        for s in portas:
+            s.close()
+    return None
+
+
+def _testar_tuya(ip):
+    try:
+        socket.create_connection((ip, PORTA_TUYA), timeout=1.5).close()
+        return ip
+    except OSError:
+        return None
+
+
+class LinhaTuya:
+    """Uma conversa aberta com o ar, nas versoes 3.3, 3.4 e 3.5 do protocolo."""
+
+    def __init__(self, ip, ident, chave, versao):
+        self.ip, self.ident, self.versao = ip, ident, versao
+        self._chave, self._n, self._sobra, self._outro_jeito = chave.encode(), 0, b"", False
+        self._s = socket.create_connection((ip, PORTA_TUYA), timeout=3)
+        try:
+            self._s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if versao != "3.3":
+                self._combinar()
+        except BaseException:
+            self.fechar()
+            raise
+
+    def fechar(self):
+        self._s.close()
+
+    def _combinar(self):
+        """Da 3.4 em diante, cada conversa usa uma chave propria."""
+        meu = os.urandom(16)
+        self._enviar(3, meu)
+        fim = time.time() + 3
+        while True:
+            cmd, _, r = self._receber(fim)
+            if cmd == 4:
+                break
+        if len(r) < 48 or not hmac.compare_digest(hmac.new(self._chave, meu, hashlib.sha256).digest(), r[16:48]):
+            raise ValueError("chave errada")
+        self._enviar(5, hmac.new(self._chave, r[:16], hashlib.sha256).digest())
+        nova, aes = bytes(a ^ b for a, b in zip(meu, r)), AES(self._chave)
+        self._chave = aes.fechar(nova, completa=False) if self.versao == "3.4" else aes.gcm(meu[:12], nova)[0]
+
+    def _enviar(self, cmd, dados):
+        self._n += 1
+        topo = self.versao.encode() + bytes(12) if cmd in (7, 13) else b""
+        if self.versao == "3.5":
+            return self._s.sendall(tuya_lacrar(self._chave, self._n, cmd, topo + dados))
+        aes = AES(self._chave)
+        corpo = topo + aes.fechar(dados) if self.versao == "3.3" else aes.fechar(topo + dados)
+        selo = 8 if self.versao == "3.3" else 36
+        msg = struct.pack(">IIII", 0x55AA, self._n, cmd, len(corpo) + selo) + corpo
+        msg += struct.pack(">I", zlib.crc32(msg)) if selo == 8 else hmac.new(self._chave, msg, hashlib.sha256).digest()
+        self._s.sendall(msg + b"\0\0\xaa\x55")
+
+    def _receber(self, fim):
+        """A proxima mensagem do ar: (comando, codigo, conteudo aberto)."""
+        while True:
+            b = self._sobra
+            i = min((x for x in (b.find(b"\0\0\x55\xaa"), b.find(b"\0\0\x66\x99")) if x >= 0), default=-1)
+            if i >= 0:
+                b = self._sobra = b[i:]
+                novo = b[2] == 0x66
+                topo = 18 if novo else 16
+                if len(b) >= topo:
+                    cmd, tam = struct.unpack(">II", b[topo - 8:topo])
+                    if tam > 65536:
+                        raise ValueError("mensagem estranha")
+                    total = topo + tam + (4 if novo else 0)
+                    if len(b) >= total:
+                        self._sobra = b[total:]
+                        return (cmd,) + self._abrir(b[:total], novo)
+            falta = fim - time.time()
+            if falta <= 0:
+                raise OSError("o ar nao respondeu")
+            self._s.settimeout(falta)
+            mais = self._s.recv(4096)
+            if not mais:
+                raise OSError("o ar fechou a conversa")
+            self._sobra += mais
+
+    def _abrir(self, msg, novo):
+        if novo:
+            cod, d = tuya_deslacrar(self._chave, msg)
+        else:
+            selo = 8 if self.versao == "3.3" else 36
+            cod, d = 0, msg[16:-selo]
+            if selo == 36 and not hmac.compare_digest(
+                    hmac.new(self._chave, msg[:-selo], hashlib.sha256).digest(), msg[-selo:-4]):
+                raise ValueError("chave errada")
+            if len(d) >= 4 and (d[:3] == b"\0\0\0" or (selo == 36 and len(d) % 16 == 4)):
+                cod, d = d[3], d[4:]
+            if d[:3] == b"3.3":
+                d = d[15:]
+            if d and len(d) % 16 == 0:
+                d = AES(self._chave).abrir(d)
+        return cod, d[15:] if d[:3] in (b"3.4", b"3.5") else d
+
+    @staticmethod
+    def _valores(d):
+        try:
+            d = json.loads(d)
+            return dict(d.get("dps") or (d.get("data") or {}).get("dps") or {})
+        except (ValueError, AttributeError, TypeError):
+            return {}
+
+    def ler(self):
+        """Tudo o que o ar informa: {numero da funcao: valor}."""
+        for _ in range(2):
+            quem = {"gwId": self.ident, "devId": self.ident, "uid": self.ident, "t": str(int(time.time()))}
+            if self._outro_jeito:       # alguns modulos 3.3 so respondem assim
+                cmd, quem = 13, dict(quem, dps={str(n): None for n in (1, 2, 3, 4, 5, 13, 102, 103, 104, 105, 106)})
+                quem.pop("gwId")
+            elif self.versao == "3.3":
+                cmd = 10
+            else:
+                cmd, quem = 16, {}
+            self._enviar(cmd, json.dumps(quem, separators=(",", ":")).encode())
+            tudo, fim = {}, time.time() + 3
+            while True:
+                veio, _, d = self._receber(fim)
+                tudo.update(self._valores(d))
+                if tudo and (veio == cmd or self._outro_jeito):
+                    return tudo
+                if veio == cmd and not self._outro_jeito:
+                    break
+            if self.versao != "3.3" or self._outro_jeito:
+                break
+            self._outro_jeito = True
+        raise OSError("o ar nao informou nada")
+
+    def mudar(self, valores):
+        """Manda os valores e espera o ar confirmar. Devolve o que ele avisou que mudou."""
+        agora = int(time.time())
+        if self.versao == "3.3":
+            cmd, d = 7, {"devId": self.ident, "uid": self.ident, "t": str(agora), "dps": valores}
+        else:
+            cmd, d = 13, {"protocol": 5, "t": agora, "data": {"dps": valores}}
+        self._enviar(cmd, json.dumps(d, separators=(",", ":")).encode())
+        mudou, fim = {}, time.time() + 4
+        while True:
+            veio, cod, d = self._receber(fim)
+            mudou.update(self._valores(d))
+            if veio == cmd:
+                if cod:
+                    raise Falha("O ar não aceitou esse pedido.")
+                return mudou
+
+
+class ContaElgin:
+    """Ar com modulo Tuya, direto pelo Wi-Fi da casa. Mesmos metodos da ContaLG."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.erro = None
+        self._erros = {}        # ar -> por que nao respondeu
+        self._estados = {}      # ar -> {numero da funcao: valor}
+        self._lido = {}
+        self._linhas = {}
+        self._trava = threading.RLock()
+
+    # chave --------------------------------------------------------------
+    @staticmethod
+    def _nuvem(base, ident, segredo, caminho, passe=""):
+        t = str(int(time.time() * 1000))
+        texto = ident + passe + t + "GET\n" + hashlib.sha256(b"").hexdigest() + "\n\n" + caminho
+        cab = {"client_id": ident, "t": t, "sign_method": "HMAC-SHA256", "User-Agent": "controle-lg",
+               "sign": hmac.new(segredo.encode(), texto.encode(), hashlib.sha256).hexdigest().upper()}
+        if passe:
+            cab["access_token"] = passe
+        try:
+            with urllib.request.urlopen(urllib.request.Request(base + caminho, headers=cab), timeout=15) as r:
+                d = json.loads(r.read(4000000))
+        except (OSError, ValueError):
+            raise Falha("Não consegui falar com a Tuya. Confira a internet do celular.")
+        if not isinstance(d, dict) or not d.get("success"):
+            cod = str(d.get("code") if isinstance(d, dict) else "")
+            if cod in ("1004", "1005", "2009"):
+                raise Falha("A Tuya não reconheceu os códigos. Copie de novo o Access ID e o Access Secret do projeto.")
+            if cod == "1013":
+                raise Falha("A hora do celular está errada. Ative a data e hora automáticas e tente de novo.")
+            if cod in ("28841002", "28841101", "28841105", "1106"):
+                raise Falha("Falta uma permissão no projeto da Tuya. Nele, abra Service API e ative o IoT Core.")
+            raise Falha("A Tuya não aceitou o pedido (código %s)." % cod)
+        return d.get("result")
+
+    def conectar(self, ident, segredo):
+        """Pega na Tuya a chave dos ares. Os dois codigos do projeto nao ficam guardados."""
+        ident, segredo = ident.strip(), segredo.strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{10,64}", ident) or not re.fullmatch(r"[A-Za-z0-9]{10,64}", segredo):
+            raise Falha("Os códigos não parecem certos. Copie o Access ID e o Access Secret do projeto da Tuya.")
+        ares, motivo = [], None
+        for base in TUYA_NUVENS:        # o projeto existe em uma regiao so
+            try:
+                ares = self._buscar(base, ident, segredo)
+            except Falha as e:
+                motivo = motivo or e
+            if ares:
+                break
+        if not ares:
+            raise motivo or Falha("Não achei ar-condicionado nesse projeto. Confira se ele está no Smart Life e se "
+                                  "você ligou o Smart Life ao projeto, em Link App Account.")
+        with self._trava:
+            self.soltar()
+            self._estados.clear()
+            self._lido.clear()
+            self._erros.clear()
+            self.erro = None
+            juntar_ares(self.cfg, "elgin", ares)
+            self.cfg.salvar()
+        return "ar:" + ares[0]["id"]
+
+    def _buscar(self, base, ident, segredo):
+        passe = (self._nuvem(base, ident, segredo, "/v1.0/token?grant_type=1") or {}).get("access_token", "")
+        aparelhos, depois = [], ""
+        for _ in range(10):
+            r = self._nuvem(base, ident, segredo, "/v1.0/iot-01/associated-users/devices?%ssize=50"
+                            % (depois and "last_row_key=%s&" % depois), passe) or {}
+            aparelhos += r.get("devices") or []
+            depois = r.get("last_row_key") or ""
+            if not r.get("has_more") or not depois:
+                break
+        aparelhos = [d for d in aparelhos if re.fullmatch(r"[A-Za-z0-9]{8,40}", str(d.get("id") or ""))]
+        certos, ares = [d for d in aparelhos if d.get("category") == "kt"], []      # kt: ar-condicionado
+        for d in certos or aparelhos:
+            mapa = self._mapa(base, ident, segredo, d["id"], passe)
+            if not certos and not {"alvo", "modo"} <= set(mapa):
+                continue
+            chave = d.get("local_key") or (self._nuvem(
+                base, ident, segredo, "/v1.0/devices/" + d["id"], passe) or {}).get("local_key") or ""
+            if len(chave.encode()) != 16:
+                raise Falha("A Tuya não enviou a chave do ar. Confira se o projeto é do tipo Smart Home.")
+            nome = str(d.get("name") or "")
+            ares.append({"id": d["id"], "nome": "Ar Elgin" if nome.lower() in ("", "smart air conditioner") else nome[:40],
+                         "chave": chave, "mapa": mapa})
+        return ares
+
+    def _mapa(self, base, ident, segredo, ar, passe):
+        """Funcoes do ar, com o numero de cada uma. Sem a lista da Tuya, vale a dos ares iguais."""
+        try:
+            modelo = json.loads(self._nuvem(base, ident, segredo, "/v2.0/cloud/thing/%s/model" % ar, passe)["model"])
+            lista = {str(p["abilityId"]): (str(p.get("code") or "").lower(), p.get("typeSpec") or {})
+                     for s in modelo["services"] for p in s.get("properties") or []}
+        except (Falha, KeyError, TypeError, ValueError):
+            return {}
+        tipos = {"alvo": "value", "ambiente": "value", "modo": "enum", "vento": "enum"}
+        mapa, usados = {}, set()
+        for comum in (False, True):         # primeiro pelo nome, depois pelo numero de costume
+            for f, (numero, nomes) in EL_FUNCOES.items():
+                for n, (codigo, tipo) in lista.items():
+                    if f in mapa or n in usados or tipo.get("type") != tipos.get(f, "bool"):
+                        continue
+                    if (n == numero and (len(n) < 3 or EL_FAMILIA <= set(lista))) if comum \
+                            else re.fullmatch(nomes, codigo):
+                        mapa[f] = {"n": n}
+                        usados.add(n)
+                        if tipo["type"] == "enum":
+                            mapa[f]["valores"] = [str(v) for v in tipo.get("range") or []]
+                        elif tipo["type"] == "value":
+                            escala = 10 ** int(tipo.get("scale") or 0)
+                            mapa[f].update(escala=escala)
+                            if "min" in tipo and "max" in tipo:
+                                mapa[f].update(min=tipo["min"] / escala, max=tipo["max"] / escala)
+        return mapa if "ligado" in mapa else {}
+
+    def sair(self):
+        with self._trava:
+            self.soltar()
+            self._estados.clear()
+            self._erros.clear()
+            juntar_ares(self.cfg, "elgin", [])
+            self.cfg.salvar()
+
+    # conversa -----------------------------------------------------------
+    def _ar(self, ident):
+        a = next((a for a in self.cfg.ares if a["id"] == ident and a.get("marca") == "elgin"), None)
+        if a is None:
+            raise Falha("Esse aparelho não está mais na lista.")
+        return a
+
+    def soltar(self):
+        """Fecha a conversa quando ninguem usa: o modulo aceita poucas ao mesmo tempo."""
+        if self._linhas and self._trava.acquire(blocking=False):
+            try:
+                while self._linhas:
+                    self._linhas.popitem()[1].fechar()
+            finally:
+                self._trava.release()
+
+    def _tentar(self, a, ip, versao=""):
+        """Abre a conversa e confere se e mesmo este ar. Devolve (valores ou None, chave recusada)."""
+        recusou = False
+        for v in (versao,) if versao in TUYA_VERSOES else TUYA_VERSOES:
+            linha = None
+            try:
+                linha = LinhaTuya(ip, a["id"], a["chave"], v)
+                valores = linha.ler()
+            except (OSError, ValueError) as e:
+                if linha:
+                    linha.fechar()
+                if linha is None and isinstance(e, OSError) and not _testar_tuya(ip):
+                    return None, False          # nao tem nada nesse endereco
+                recusou = True
+                continue
+            self._linhas[a["id"]] = linha
+            if (a.get("ip"), a.get("versao")) != (ip, v):
+                a.update(ip=ip, versao=v)
+                self.cfg.salvar()
+            return valores, False
+        return None, recusou
+
+    def _falar(self, a, completa=False):
+        """Le o ar, abrindo a conversa se preciso."""
+        linha = self._linhas.get(a["id"])
+        if linha:
+            try:
+                return linha.ler()
+            except (OSError, ValueError):       # ele fecha sozinho de vez em quando
+                self._linhas.pop(a["id"]).fechar()
+        recusou = False
+        if a.get("ip"):
+            valores, recusou = self._tentar(a, a["ip"], a.get("versao", ""))
+            if valores:
+                return valores
+        achado = ouvir_tuya(a["id"], TUYA_ESCUTA)
+        if achado:
+            valores, recusou = self._tentar(a, *achado)
+            if valores:
+                return valores
+            raise Falha(EL_RECUSOU if recusou else "O ar está na rede, mas não respondeu. Tente de novo.")
+        eu = meu_ip() if completa else None
+        if eu and ipaddress.ip_address(eu).is_private:
+            rede = [str(x) for x in ipaddress.ip_network(eu + "/24", strict=False).hosts() if str(x) != eu]
+            for ip in varrer(_testar_tuya, rede):
+                valores, negou = self._tentar(a, ip)
+                if valores:
+                    return valores
+                recusou = recusou or negou
+        raise Falha(EL_DUVIDA if recusou else EL_LONGE)      # sem o anuncio, nao da para saber se era ele
+
+    # leitura ------------------------------------------------------------
+    def atualizar(self, ident, idade=4, completa=False):
+        with self._trava:
+            espera = max(idade, 20) if self._erros.get(ident) and not completa else idade
+            if time.time() - self._lido.get(ident, 0) < espera:
+                return
+            try:
+                a = self._ar(ident)
+                self._estados[ident] = dict(self._estados.get(ident) or {}, **self._falar(a, completa))
+                self.erro = None
+            except Falha as e:
+                self.erro = str(e)
+                self._estados.pop(ident, None)
+            self._erros[ident] = self.erro
+            self._lido[ident] = time.time()
+
+    def _achar(self, a, e, f):
+        """(descricao, valor bruto) de uma funcao. O valor e None se este ar nao tem."""
+        if a.get("mapa"):
+            d = a["mapa"].get(f) or {}
+        else:
+            n = EL_FUNCOES[f][0]
+            d = {"n": n} if len(n) < 3 or EL_FAMILIA <= set(e) else {}
+        return d, e.get(d.get("n"))
+
+    def estado(self, ident):
+        a, e = self._ar(ident), self._estados.get(ident)
+        if not e:
+            return {"pronto": False, "erro": self._erros.get(ident)}
+
+        def graus(f):
+            d, v = self._achar(a, e, f)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None, 1
+            escala = d.get("escala") or 1
+            if v / escala > 60:         # vem em decimos de grau
+                escala *= 10
+            v = v / escala
+            return int(v) if v == int(v) else v, escala
+
+        def opcoes(f, nomes):
+            d, v = self._achar(a, e, f)
+            if not isinstance(v, str):
+                return None, {}
+            aceitos = {}
+            for x in d.get("valores") or list(nomes):
+                aceitos.setdefault(nomes.get(x), x)
+            aceitos.pop(None, None)
+            if not d.get("valores"):        # sem a lista da Tuya: so os nomes que os ares iguais usam
+                aceitos = {n: x for n, x in aceitos.items() if n not in ("LOW_MID", "MID_HIGH", "POWER")}
+            if nomes.get(v):
+                aceitos[nomes[v]] = v
+            return nomes.get(v), aceitos
+
+        ligado = self._achar(a, e, "ligado")[1] is True
+        modo, modos = opcoes("modo", EL_MODOS)
+        vento, ventos = opcoes("vento", EL_VENTOS)
+        tipo = e.get("108")                 # o bit 8 diz se o ar tambem esquenta
+        if modo != "HEAT" and isinstance(tipo, int) and not tipo & 8:
+            modos.pop("HEAT", None)
+        (alvo, escala), (ambiente, _) = graus("alvo"), graus("ambiente")
+        d = self._achar(a, e, "alvo")[0]
+        chaves = {}
+        for f in EL_CHAVES:
+            v = self._achar(a, e, f)[1]
+            chaves[f] = v if isinstance(v, bool) and not (f in EL_PARADO and ligado and not v) else None
+        return {
+            "pronto": True, "erro": self._erros.get(ident), "ligado": ligado,
+            "modo": modo, "modos": [m for m in ("COOL", "HEAT", "AIR_DRY", "FAN", "AUTO") if m in modos],
+            "vento": vento, "ventos": [v for v in dict.fromkeys(EL_VENTOS.values()) if v in ventos],
+            "alvo": alvo, "ambiente": ambiente, "muda_alvo": modo != "FAN" and alvo is not None,
+            "min": d.get("min", 16), "max": d.get("max", 32), "passo": 1, "_escala": escala,
+            "_modos": modos, "_ventos": ventos, "horarios": {}, "paleta": None,
+            "lados": None, "economia": None, "silencio": None, "rapido": None, "luz": None, **chaves,
+        }
+
+    # comandos -----------------------------------------------------------
+    def comandar(self, ident, acao, valor):
+        with self._trava:
+            a, est = self._ar(ident), self.estado(ident)
+            if not est["pronto"]:
+                raise Falha(est["erro"] or "Ainda estou lendo o ar. Tente de novo em instantes.")
+            if acao in EL_PARADO and valor and est["ligado"]:
+                raise Falha("Esta função só começa com o ar desligado.")
+            if acao not in ("ligado",) + EL_PARADO and not est["ligado"]:
+                raise Falha("Ligue o ar primeiro.")
+            if acao == "modo" and valor in est["modos"]:
+                novo = est["_modos"][valor]
+            elif acao == "vento" and valor in est["ventos"]:
+                novo = est["_ventos"][valor]
+            elif acao == "alvo":
+                if not est["muda_alvo"]:
+                    raise Falha("Este modo não usa temperatura.")
+                if isinstance(valor, bool) or not isinstance(valor, (int, float)) \
+                        or not est["min"] <= valor <= est["max"]:
+                    raise Falha("O ar aceita de %g a %g graus." % (est["min"], est["max"]))
+                novo = int(round(valor * est["_escala"]))
+            elif acao == "ligado" or (acao in EL_CHAVES and est[acao] is not None):
+                novo = bool(valor)
+            else:
+                raise Falha("Este ar não tem essa opção.")
+            muda = {self._achar(a, self._estados[ident], acao)[0]["n"]: novo}
+            for vez in range(2):
+                try:
+                    if ident not in self._linhas:
+                        self._falar(a)
+                    veio = self._linhas[ident].mudar(muda)
+                    break
+                except (OSError, ValueError):
+                    if ident in self._linhas:
+                        self._linhas.pop(ident).fechar()
+                    if vez:
+                        raise Falha("O ar não respondeu. Tente de novo.")
+            # Mostra logo a mudanca e confere com o ar em seguida.
+            self._estados[ident].update(veio)
+            self._estados[ident].update(muda)
+            self._lido[ident] = time.time() - 2
+
+    def marcar(self, *_, **__):
+        raise Falha("Este ar não aceita horário por aqui. Marque no Smart Life, em Schedule.")
+
+    desmarcar = marcar
+
+
 # ----------------------------------------------------------- Infravermelho
 # O celular do controle pode nao ter infravermelho. Um celular antigo que tenha
 # fica no comodo rodando "controle --emissor" e repassa os sinais.
@@ -2750,6 +3399,7 @@ class Gerente:
         self.cfg = Config()
         self.lg = ContaLG(self.cfg)
         self.hs = ContaHisense(self.cfg)
+        self.el = ContaElgin(self.cfg)
         self.ir = Emissores(self.cfg)
         self._paleta = threading.Lock()
         self.voz = Voz(self)
@@ -2787,8 +3437,11 @@ class Gerente:
         while True:
             time.sleep(0.5)
             tipo, _, ident = (self.cfg.ativo or "").partition(":")
-            if tipo == "ar" and time.time() - self._visto < 5:
-                self.conta(ident).atualizar(ident)
+            conta = self.conta(ident) if tipo == "ar" and time.time() - self._visto < 5 else None
+            if conta is not self.el:
+                self.el.soltar()
+            if conta:
+                conta.atualizar(ident)
 
     # aparelhos ----------------------------------------------------------
     def tv(self):
@@ -2798,8 +3451,8 @@ class Gerente:
         return self.tvs[ident]
 
     def conta(self, ident):
-        """A conta que cuida deste ar: LG ou Hisense."""
-        return self.hs if self._dados("ar:" + ident).get("marca") == "hisense" else self.lg
+        """A conta que cuida deste ar."""
+        return {"hisense": self.hs, "elgin": self.el}.get(self._dados("ar:" + ident).get("marca"), self.lg)
 
     def mexer_paleta(self, ident, tempo):
         """Anda um pouco com a paleta: liga a oscilacao, espera e desliga.
@@ -2968,6 +3621,13 @@ class Gerente:
         self.hs.sair()
         self._acertar_ativo()
 
+    def conectar_elgin(self, ident, segredo):
+        self.selecionar(self.el.conectar(ident, segredo))
+
+    def sair_elgin(self):
+        self.el.sair()
+        self._acertar_ativo()
+
     def sair_lg(self):
         self.lg.sair()
         self._acertar_ativo()
@@ -2994,7 +3654,8 @@ class Gerente:
             "aparelhos": [dict(lugar(t), id="tv:" + t["id"], marca=t.get("marca") or "", modelo=None if t.get("marca") == "samsung" else t.get("modelo") or "",
                                info={"roku": "Roku · ", "samsung": "Samsung · "}.get(t.get("marca"), "TV · ") + t["ip"])
                            for t in self.cfg.tvs]
-                         + [dict(lugar(a), id="ar:" + a["id"], marca=a.get("marca") or "", modelo=a.get("modelo") or "", info="Ar-condicionado " + ("Hisense" if a.get("marca") else "LG"))
+                         + [dict(lugar(a), id="ar:" + a["id"], marca=a.get("marca") or "", modelo=None if a.get("marca") == "elgin" else a.get("modelo") or "",
+                                 info="Ar-condicionado " + {"hisense": "Hisense", "elgin": "Elgin"}.get(a.get("marca"), "LG"))
                             for a in self.cfg.ares]
                          + [dict(lugar(x), id="ir:" + x["id"], info="Lâmpada · infravermelho") for x in self.cfg.infra],
             "casa": self.cfg.casa,
@@ -3006,6 +3667,7 @@ class Gerente:
             "ir": {"erro": self.ir.erro.get(ident), "codigos": self._dados(ativo).get("codigos", 0),
                    "total": len(CODIGOS_LUZ)} if tipo == "ir" else None,
             "lg": bool(self.cfg.lg.get("token")), "hs": bool(self.cfg.hs.get("token")),
+            "el": any(a.get("marca") == "elgin" for a in self.cfg.ares),
             "ajustes": self.cfg.ajustes,
             "internet": PORTA_INTERNET if arquivo_internet() else 0,
             "fora": self.cfg.fora,
@@ -3336,6 +3998,14 @@ class Voz:
         if tem("economia|economico") and e["economia"] is not None:
             manda("economia", not desligar)
             return "Economia " + ("desligada" if desligar else "ligada")
+        for r, acao, titulo in (("visor|display|painel", "visor", "Visor"), (r"ioni\w+|ions", "ion", "Ionizador"),
+                                (r"(?:auto)?limpeza|limpa\w*", "limpeza", "Limpeza"), (r"anti ?mofo|mofo", "mofo", "Antimofo")):
+            if tem(r) and acao in e:
+                if e[acao] is None:
+                    raise Falha("Esta função só começa com o ar desligado." if acao in EL_PARADO and e["ligado"]
+                                else "Este ar não tem essa opção.")
+                manda(acao, not desligar)
+                return titulo + (" desligado" if desligar else " ligado").replace("o", "a" if acao == "limpeza" else "o")
         if tem("desliga|desligar|desligue|apaga|apagar"):
             for r, acao in (("silencioso", "silencio"), ("turbo|rapido", "rapido"), ("dormir|noturno", "dormir")):
                 if tem("modo") and tem(r) and e.get(acao) is not None:
@@ -4044,6 +4714,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <button data-ir="adicionar">Adicionar TV ou Roku</button>
 <button data-ir="conta" id="bConta">Adicionar ar-condicionado LG</button>
 <button data-ir="hisense" class="bHs">Adicionar ar-condicionado Hisense</button>
+<button data-ir="elgin" class="bEl">Adicionar ar-condicionado Elgin</button>
 <button data-ir="emissor" id="bLuz">Adicionar lâmpada (infravermelho)</button>
 </section>
 
@@ -4067,6 +4738,7 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <input type="text" id="ip" inputmode="decimal" placeholder="192.168.0.50" autocomplete="off"><button>Usar este endereço</button></form>
 <button data-ir="conta" id="bConta2">Adicionar ar-condicionado LG</button>
 <button data-ir="hisense" class="bHs">Adicionar ar-condicionado Hisense</button>
+<button data-ir="elgin" class="bEl">Adicionar ar-condicionado Elgin</button>
 </section>
 
 <section id="v-hisense" hidden>
@@ -4078,6 +4750,17 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <p class="dica">A senha vai direto para a Hisense e não fica guardada aqui.</p>
 </div>
 <div id="hsOk" class="lista" hidden><p>Sua conta Hisense está conectada.</p><button id="sairHs">Desconectar a conta Hisense</button></div>
+</section>
+
+<section id="v-elgin" hidden>
+<div class="topo"><button class="red" data-ir="aparelhos" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ar-condicionado Elgin</h1></div>
+<div id="elNova" class="lista" style="gap:14px">
+<p>O ar já precisa estar no app Smart Life. Copie aqui os dois códigos do seu projeto no site da Tuya.</p>
+<form id="fEl" class="lista"><label for="elI" class="dica">Access ID</label><input type="text" id="elI" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false"><label for="elS" class="dica">Access Secret</label><input type="password" id="elS" autocomplete="off"><button class="pri" id="bEl">Conectar</button></form>
+<p class="dica">Os códigos servem só para buscar a chave do ar e não ficam guardados. A chave fica só neste celular.</p>
+<p class="dica">Depois disso, o controle fala direto com o ar. Ele só responde no Wi-Fi da casa onde está.</p>
+</div>
+<div id="elOk" class="lista" hidden><p>O ar Elgin está na lista. Ele só responde no Wi-Fi da casa onde está.</p><p class="dica">Se ele sair do Smart Life e entrar de novo, desconecte e conecte outra vez.</p><button id="sairEl">Desconectar o ar Elgin</button></div>
 </section>
 
 <section id="v-conta" hidden>
@@ -4213,7 +4896,7 @@ $('modelo').onclick=async()=>{vibra();const m=original()?'':'original',id=est.at
 function topo(){document.querySelector('main').scrollTop=alturas[remNaTela()]||0}
 let alturas={};try{alturas=JSON.parse(localStorage.getItem('alturas'))||{}}catch(e){}
 document.querySelector('main').addEventListener('scroll',e=>{const r=remNaTela();if(!r)return;alturas[r]=e.target.scrollTop;try{localStorage.setItem('alturas',JSON.stringify(alturas))}catch(e){}},{passive:true});
-$('cTentar').onclick=$('semTenta').onclick=()=>manda('tentar').then(le);
+$('cTentar').onclick=$('semTenta').onclick=()=>{const d=este();if(d&&d.marca==='elgin')avisa('Procurando o ar no Wi-Fi. Leva até 30 segundos.');manda('tentar').then(le)};
 $('bAut').onclick=()=>{ir('');manda('tentar').then(le)};
 $('busca').onclick=()=>manda('procurar',{completa:true}).then(le);
 $('cF').onsubmit=async e=>{e.preventDefault();const v=$('ip').value.trim();if(!v){avisa('Digite o endereço IP da TV.');$('ip').focus();return}if(await manda('adicionar',{ip:v})){$('ip').value='';aba='controle';folha=''}le()};
@@ -4236,6 +4919,10 @@ const escondeTudo=()=>esconde.forEach(f=>f());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)escondeTudo()});
 $('fHs').onsubmit=async e=>{e.preventDefault();const m=$('hsE').value.trim(),v=$('hsS').value;if(!m||!v){avisa('Preencha o e-mail e a senha.');$(m?'hsS':'hsE').focus();return}
   escondeTudo();$('bHs').disabled=true;$('bHs').textContent='Conectando';const ok=await manda('hs_conectar',{email:m,senha:v});$('bHs').disabled=false;$('bHs').textContent='Conectar';if(ok){$('hsS').value='';folha=''}le()};
+$('fEl').onsubmit=async e=>{e.preventDefault();const i=$('elI').value.trim(),v=$('elS').value.trim();if(!i||!v){avisa('Preencha os dois códigos.');$(i?'elS':'elI').focus();return}
+  escondeTudo();$('bEl').disabled=true;$('bEl').textContent='Buscando a chave do ar';const ok=await manda('el_conectar',{id:i,segredo:v});$('bEl').disabled=false;$('bEl').textContent='Conectar';await le();
+  if(ok){$('elI').value=$('elS').value='';edita(este());avisa('Ar adicionado. Escolha o nome e a casa.')}};
+$('sairEl').onclick=()=>manda('el_sair').then(le);
 /* lampada por infravermelho */
 for(const[k,h,n]of[['vermelho','#ef4a3a','Vermelho'],['verde','#2f9e58','Verde'],['azul','#2a5be0','Azul'],['branco','#ffffff','Branco'],['laranja','#f59b2c','Laranja'],['celeste','#28a5ea','Azul-claro'],['anil','#4a5ba8','Anil'],['ambar','#edc62a','Âmbar'],['ciano','#1b93c4','Ciano'],['roxo','#8059c0','Roxo'],['amarelo','#eee62a','Amarelo'],['petroleo','#1a7a96','Verde-petróleo'],['rosa','#f3729f','Rosa']]){const b=document.createElement('button'),i=document.createElement('i');b.dataset.l=k;b.className='tinta';b.setAttribute('aria-label',n);i.style.background=h;b.append(i);$('luzCores').append(b)}
 let luzFila=Promise.resolve(),luzN=0;
@@ -4312,7 +4999,8 @@ function pintaLista(){
   $('busca').disabled=est.procurando;
   $('pBusca').textContent=est.procurando?'Procurando no Wi-Fi. Deixe a TV ligada. Leva até 40 segundos.':est.achadas.length?'Toque na TV que você quer adicionar.':'Nenhuma TV nova apareceu. Confira se ela está ligada e se o celular está no mesmo Wi-Fi, sem VPN. Depois toque em “Procurar de novo”, que faz uma busca mais completa.';
   $('contaNova').hidden=est.lg;$('contaOk').hidden=!est.lg;
-  $$('.bHs').forEach(b=>b.textContent=est.hs?'Conta Hisense':'Adicionar ar-condicionado Hisense');$('hsNova').hidden=est.hs;$('hsOk').hidden=!est.hs}
+  $$('.bHs').forEach(b=>b.textContent=est.hs?'Conta Hisense':'Adicionar ar-condicionado Hisense');$('hsNova').hidden=est.hs;$('hsOk').hidden=!est.hs;
+  $$('.bEl').forEach(b=>b.textContent=est.el?'Ar-condicionado Elgin':'Adicionar ar-condicionado Elgin');$('elNova').hidden=!!est.el;$('elOk').hidden=!est.el}
 
 /* voz */
 const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,ouviu='';
@@ -4355,10 +5043,10 @@ function pintaAr(){const a=est.ar,g=v=>String(v).replace('.',',')+'°';
   $('arErro').textContent=a.erro||'';$('arErro').hidden=!a.erro;
   pintaHora();
   chips('arModos',a.modos,MODOS,a.modo,'modo');chips('arVentos',a.ventos,VENTOS,a.vento,'vento');$('hModo').hidden=!a.modos.length;$('hVento').hidden=!a.ventos.length;
-  {const p=a.paleta,o=a.vertical===true;$('arPal').hidden=!p&&a.vertical==null;$$('[data-p]').forEach(b=>b.parentElement.hidden=!p);$('palMexe').hidden=!!p;
+  {const p=a.paleta,o=a.vertical===true;$('arPal').hidden=!p&&(a.vertical==null||este().marca==='elgin');$$('[data-p]').forEach(b=>b.parentElement.hidden=!p);$('palMexe').hidden=!!p;
    const[x,y]=$$('[data-m]');x.textContent=mexendo?'Mexendo…':o?'Parar aqui':'Mexer um pouco';y.hidden=o&&!mexendo;x.disabled=y.disabled=mexendo;
    $('palTxt').textContent=p?(p.lugar?'Altura '+p.lugar+' de '+p.total+', contando de cima':'Oscilando. Toque em uma seta para parar e escolher a altura.'):o&&!mexendo?'Toque em Parar aqui um pouco antes do ponto que você quer.':'Toque até a paleta chegar onde você quer. Se passar, continue tocando que ela volta.'}
-  if(mudou('chAr',[est.ativo,a.vertical,a.lados,a.economia,a.silencio,a.rapido,a.dormir]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia'],['silencio','Silencioso'],['rapido','Resfriamento rápido'],['dormir','Dormir']].filter(c=>a[c[0]]!=null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
+  if(mudou('chAr',[est.ativo,a.vertical,a.lados,a.economia,a.silencio,a.rapido,a.dormir,a.visor,a.ion,a.limpeza,a.mofo]))$('arChaves').replaceChildren(...[['vertical','Oscilar para cima e para baixo'],['lados','Oscilar para os lados'],['economia','Economia de energia'],['silencio','Silencioso'],['rapido','Resfriamento rápido'],['dormir','Dormir'],['visor','Visor do ar'],['ion','Ionizador'],['limpeza','Limpeza'],['mofo','Antimofo']].filter(c=>a[c[0]]!=null).map(([k,n])=>{const v=a[k],b=bt(n,()=>ar(k,!v),'','chave');b.setAttribute('aria-pressed',v);return b}))}
 
 $$('[data-p]').forEach(b=>b.onclick=()=>ar('paleta',b.dataset.p));
 let mexendo=false;
@@ -4435,18 +5123,18 @@ const TX={
  desligada:['TV desconectada','Ligue no botão vermelho.'],
  semRoku:['Roku desconectado','Confira a tomada e o Wi-Fi dele.'],
  ar:['Lendo o ar-condicionado','Leva alguns segundos.'],arErro:['Não consegui falar com o ar','']};
-function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle',...REMS,'numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
+function mostra(v){const cx=$('vozBox'),lar=$(v==='voz'?'v-voz':'v-aparelhos');if(cx.parentNode!==lar)v==='voz'?lar.querySelector('.topo').after(cx):lar.prepend(cx);['espera','controle',...REMS,'numeros','apps','texto','ar','luz','emissor','aparelhos','editar','adicionar','conta','hisense','elgin','voz','ajustes'].forEach(x=>$('v-'+x).hidden=x!==v)}
 function pinta(){if(!est||parado)return;
   const s=est.tipo==='tv'&&est.tv?est.tv.situacao:'',arOk=est.tipo==='ar'&&est.ar&&est.ar.pronto,luz=est.tipo==='ir'&&!!est.ir;
   const d=est.aparelhos.find(x=>x.id===est.ativo);
   $('nome').textContent=d?d.nome:'Controle de Casa';
   document.body.classList.toggle('on',s==='conectada'||(arOk&&est.ar.ligado&&!est.ar.erro));
-  $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Sem conexão'}[s]||'Nenhum aparelho');
+  $('sit').textContent=luz?(est.ir.erro?'Sem resposta':'Pronta'):est.tipo==='ar'?(arOk?(est.ar.erro?'Sem resposta':est.ar.ligado?'Ligado':'Desligado'):est.ar&&est.ar.erro?'Sem resposta':'Conectando'):({conectando:'Conectando',autorizar:'Aguardando você aceitar',negado:'Recusada',conectada:'Conectada',desligada:'Sem conexão'}[s]||'Nenhum aparelho');
   $('energia').hidden=!((s==='conectada'||s==='desligada')&&est.tv.energia!==false||arOk);if(!est.tv)$('alerta').hidden=true;$('engrenagem').hidden=false;$('mic').hidden=!est.ativo;
   pintaAjustes();pintaLista();if(est.tv)pintaTV();if(arOk){pintaAr();pintaRem()}if(luz)pintaLuz();
   let v=folha;
   if((!v||v==='aparelhos')&&!est.aparelhos.length)v='adicionar';
-  const ini=['aparelhos','adicionar','editar','conta','hisense','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
+  const ini=['aparelhos','adicionar','editar','conta','hisense','elgin','emissor'].includes(v)||(v==='ajustes'&&antesAj);document.body.classList.toggle('ini',!!ini);
   $('troca').setAttribute('aria-label',ini?'Início':'Voltar');document.body.classList.toggle('dentro',!ini&&(!!folha||emAba()));guarda();
   if(ini){$('nome').textContent='Controle de Casa';$('sit').textContent=est.casa||'Todos os aparelhos';$('energia').hidden=$('mic').hidden=true}
   if(!v){if(A_VISTA.includes(s))v=aba;else if(arOk)v='ar';else if(luz)v='luz';else{v='espera';const k=est.tipo==='ar'?(est.ar&&est.ar.erro?'arErro':'ar'):s;const t=TX[k]||TX.conectando;$('cT').textContent=t[0];$('cP').textContent=k==='arErro'?est.ar.erro:k==='negado'?est.tv.recado||recusa(est.tv.motivo):t[1];$('cTentar').hidden=!['negado','arErro'].includes(k)}}
@@ -4607,7 +5295,8 @@ class Pedido(BaseHTTPRequestHandler):
                 if (g.cfg.ativo or "").startswith("ir:"):
                     pass
                 elif (g.cfg.ativo or "").startswith("ar:"):
-                    g.conta(g.ar()).atualizar(g.ar(), 5)
+                    conta = g.conta(g.ar())     # a busca completa na rede so acontece a pedido
+                    conta.atualizar(g.ar(), 0, completa=True) if conta is g.el else conta.atualizar(g.ar(), 5)
                 else:
                     g.tv().tentar()
             elif c == "paleta":
@@ -4624,6 +5313,10 @@ class Pedido(BaseHTTPRequestHandler):
                 g.conectar_lg(texto_de(d, "token"))
             elif c == "hs_conectar":
                 g.conectar_hisense(texto_de(d, "email"), texto_de(d, "senha"))
+            elif c == "el_conectar":
+                g.conectar_elgin(texto_de(d, "id"), texto_de(d, "segredo"))
+            elif c == "el_sair":
+                g.sair_elgin()
             elif c == "hs_sair":
                 g.sair_hisense()
             elif c == "lg_sair":
