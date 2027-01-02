@@ -5144,13 +5144,13 @@ $('fV').onsubmit=e=>{e.preventDefault();const v=$('cv').value.trim();if(!v){avis
 /* relogio: um aviso com resposta. O relogio espelha o aviso, e a resposta chega ao /avisos.js mesmo com a pagina fechada */
 const temAviso='serviceWorker' in navigator&&!!window.Notification&&Notification.maxActions>0;$('relB').hidden=!temAviso;
 const relLigado=()=>{try{return temAviso&&Notification.permission==='granted'&&localStorage.getItem('relogio')==='1'}catch(e){return false}};
-const REL_SIM='O aviso fica no celular e no relógio. Nele, toque em Mensagem e fale: “liga o ar da sala”. Se você apagar o aviso, abra e feche o controle que ele volta.';
+const REL_SIM='O aviso fica no celular e no relógio. Nele, toque em Mensagem e fale: “liga o ar da sala”. Se você apagar o aviso, ele volta sozinho. Para tirar, desligue aqui.';
 const relDiz=t=>{$('pRel').textContent=t||(relLigado()?REL_SIM:'Deixa um aviso no relógio para você responder falando, como em uma mensagem.')};
 const relPede=async m=>{await navigator.serviceWorker.register('/avisos.js');(await navigator.serviceWorker.ready).active.postMessage(m)};
 function pintaRel(){if(mudou('rel',relLigado())){$('cRel').setAttribute('aria-pressed',relLigado());relDiz()}}
 $('cRel').onclick=async()=>{vibra();const liga=!relLigado();try{
     if(liga&&await Notification.requestPermission()!=='granted'){relDiz('As notificações estão bloqueadas. Libere nas permissões do site, no cadeado do navegador.');return}
-    await relPede(liga?'mostra':'some');localStorage.setItem('relogio',liga?'1':'');pintaRel();if(liga)relDiz('Bloqueie a tela do celular agora. O aviso chega ao relógio em 8 segundos.')}
+    await relPede(liga?'mostra':'some');localStorage.setItem('relogio',liga?'1':'');pintaRel();if(liga)relDiz('Pronto, é só esta vez. Bloqueie a tela do celular: o aviso chega ao relógio em 8 segundos.')}
   catch(e){relDiz('Não consegui criar o aviso neste navegador. Abra o controle no Chrome.')}};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&!parado&&relLigado())relPede('volta').catch(()=>{})});
 if(relLigado())navigator.serviceWorker.register('/avisos.js').catch(()=>{});
@@ -5317,11 +5317,11 @@ async function pede(texto){
   clearTimeout(demora);await mostra(diz)}
 async function abre(){const c=(await clients.matchAll({type:'window'}))[0];if(c)await c.focus();else await clients.openWindow('/')}
 self.oninstall=()=>self.skipWaiting();
-self.onmessage=e=>{const eu=++vez;
-  if(e.data==='some'){e.waitUntil(acha().then(l=>l.forEach(n=>n.close())));return}
-  /* espera a tela ser bloqueada: com o celular em uso, o aviso pode nao ir para o relogio */
-  e.waitUntil(new Promise(r=>setTimeout(r,8000)).then(async()=>{
-    if(eu===vez&&!(await acha()).length)await mostra(CONVITE)}))};
+/* espera a tela ser bloqueada: com o celular em uso, o aviso pode nao ir para o relogio */
+async function volta(){const eu=++vez;await new Promise(r=>setTimeout(r,8000));if(eu===vez&&!(await acha()).length)await mostra(CONVITE)}
+self.onmessage=e=>{if(e.data==='some'){vez++;e.waitUntil(acha().then(l=>l.forEach(n=>n.close())))}else e.waitUntil(volta())};
+/* so acontece quando a pessoa apaga o aviso. Ele volta sozinho, para nao precisar do celular; quem tira e a chave dos ajustes */
+self.onnotificationclose=e=>e.waitUntil(volta());
 self.onnotificationclick=e=>{const t=(e.reply||'').trim().slice(0,300);
   e.waitUntil(e.action!=='falar'?abre():t?pede(t):mostra('Não ouvi nada. '+CONVITE))};
 """
