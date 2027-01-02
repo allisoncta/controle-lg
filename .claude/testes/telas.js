@@ -72,6 +72,8 @@ const CONTROLE = [
   ['tv-apps', TV, aba('apps')],
   ['tv-texto', TV, aba('texto')],
   ['tv-original', com('tv:a', tvLG, 'original'), aba('controle')],
+  ['tv-magic', com('tv:a', tvLG, 'magic'), aba('controle')],
+  ['tv-magic-desligada', com('tv:a', { ...tvLG, situacao: 'desligada', mudo: true }, 'magic'), aba('controle')],
   ['tv-alerta', com('tv:a', { ...tvLG, alerta: 'Para ligar pelo celular, ative na TV: Configurações, Geral, Dispositivos, Ligar pelo celular.' }), aba('controle')],
   ['tv-desligada', com('tv:a', { ...tvLG, situacao: 'desligada' }), aba('controle')],
   ['tv-desligada-original', com('tv:a', { ...tvLG, situacao: 'desligada' }, 'original'), aba('controle')],

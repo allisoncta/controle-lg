@@ -45,7 +45,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.26"
+VERSAO = "1.27"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -67,7 +67,7 @@ BOTOES = set(
     "LEFT RIGHT UP DOWN ENTER BACK EXIT HOME MENU INFO GUIDE LIST DASH MUTE "
     "VOLUMEUP VOLUMEDOWN CHANNELUP CHANNELDOWN RED GREEN YELLOW BLUE "
     "PLAY PAUSE STOP REWIND FASTFORWARD SAP CC "
-    "SEARCH INPUT_HUB LIVE_ZOOM RECORD FAVORITES FLASHBACK "
+    "SEARCH INPUT_HUB LIVE_ZOOM RECORD FAVORITES FLASHBACK SCREEN_REMOTE ALEXA "
     "0 1 2 3 4 5 6 7 8 9".split()
 )
 
@@ -3572,7 +3572,7 @@ class Gerente:
             raise Falha("Esse aparelho não está mais na lista.")
         if not ident.startswith(("tv:", "ar:")) or d.get("marca") == "samsung":
             raise Falha("Esse aparelho só tem um modelo de controle.")
-        if modelo not in ("", "original"):
+        if modelo not in ("", "original") and not (modelo == "magic" and ident.startswith("tv:") and not d.get("marca")):
             raise Falha("Escolha um dos modelos de controle.")
         d["modelo"] = modelo
         self.cfg.salvar()
@@ -4409,6 +4409,24 @@ main>.igual{gap:0;flex:none}
 .rem .mkN,.rem .mkP,.rem .mkG{border:4px solid #26292e;border-radius:20px}.rem .mkT{border-radius:20px;background:#2f3136;color:#fff}
 .rem .mkN{background:#fff;color:#d8232f}.rem .mkP{background:#3f86d2;color:#14305c}.rem .mkG{background:#e5312f;color:#fff}
 .rem .mkL{background:#f4f5f7;color:#d5302c;border-radius:9px}.rem .mkA{color:#17191c}.rem .mkC{background:#f4f5f7;color:#17191c;border:5px solid #26292e;border-radius:12px}
+.mg{--b:calc(62px*var(--k));position:relative;max-width:340px;width:100%;margin:0 auto;padding:22px 20px 64px;border-radius:112px 112px 46px 46px/92px 92px 46px 46px;color:#e9eaec;background:linear-gradient(90deg,#0000 0 91%,#ffffff12 97%,#0000),linear-gradient(168deg,#3a3c40 0,#232427 16%,#151618 48%,#0c0d0e 74%);box-shadow:inset 0 0 0 1px #55585d,inset 0 2px 3px #8b8f9580,inset 0 0 0 5px #0a0a0b,0 10px 24px #0008}
+.mg button{min-height:0;min-width:0;padding:0;display:grid;place-items:center;color:#e9eaec;font-weight:500;line-height:1}
+.mg .b{width:var(--b);height:var(--b);border-radius:50%;justify-self:center;background:radial-gradient(circle at 42% 24%,#62666c 0,#45484d 34%,#303236 74%,#26282b);box-shadow:0 2px 3px #000c,0 0 0 2px #0b0b0c,inset 0 1px 1px #ffffff2e;font-size:24px}
+.mg .b.ap,.mg .b:active{transform:none;filter:brightness(.72)}.mg .b.pal{font-size:12px;font-weight:600;letter-spacing:.02em}.mg .mudoB[aria-pressed=true]{color:var(--verm)}
+.mgT{display:grid;grid-template-columns:repeat(3,1fr);align-items:center;height:calc(62px*var(--k));margin-bottom:10px;position:relative}.mgT #gPw{grid-column:1/3;justify-self:center;margin-right:8px;width:calc(62px*var(--k));height:calc(62px*var(--k));border-radius:50%;background:none;color:#e0384a}.mgT #gPw svg{width:44px;height:44px;stroke-width:2.1;filter:drop-shadow(0 1px 1px #000)}
+.mgT::after{content:"";justify-self:center;width:6px;height:6px;border-radius:50%;background:#000;box-shadow:0 1px 0 #ffffff30}
+.br{position:absolute;width:4px;height:4px;border-radius:50%;background:#777b81;box-shadow:0 9px #777b81,0 18px #777b81;pointer-events:none}.br1{left:calc(33.3% + 48px);top:calc(50% - 11px);box-shadow:0 9px #777b81,0 18px #777b81,9px 0 #777b81}
+.mgN{display:grid;grid-template-columns:repeat(3,1fr);gap:calc(11px*var(--k)) 0}.mgN small{grid-column:3;justify-self:center;font-size:11px;font-weight:600;color:#a3a7ad;margin:-5px 0 -2px;letter-spacing:.03em}
+.mgV{display:grid;grid-template-columns:repeat(3,1fr);height:calc(178px*var(--k));margin-top:10px;position:relative;z-index:1}.mgV .col{width:calc(64px*var(--k));justify-self:center;border-radius:999px;background:linear-gradient(#484b50,#34363a 44%,#1f2023 50%,#3b3e42 56%,#2e3034);box-shadow:0 2px 3px #000c,0 0 0 2px #0b0b0c,inset 0 1px 1px #ffffff2e}.mgV .col button.ap,.mgV .col button:active{background:#0005}.mgV .col svg{width:34px;height:34px;stroke-width:2.2;color:#b6b9be}.mgV .col span{font-size:12px;font-weight:600;color:#d3d5d8;white-space:nowrap}
+.mgV .meio2{position:relative}.mgV .meio2 .b{position:absolute;left:50%;margin-left:calc(var(--b)/-2);top:calc(50% - var(--b)*.62)}.mgV .meio2 #gMic{top:auto;bottom:calc(-30px*var(--k))}
+.mgA{position:relative;height:calc(338px*var(--k));margin-top:calc(14px*var(--k))}.mgA>.b{position:absolute}.mgA .a1{left:calc(16.6% - var(--b)/2);top:0}.mgA .a2{right:calc(16.6% - var(--b)/2);top:0}.mgA .a3{left:calc(16.6% - var(--b)/2);bottom:0}.mgA .a4{right:calc(16.6% - var(--b)/2);bottom:0}.mgA .a3,.mgA .a4{background:radial-gradient(circle at 42% 24%,#4a4d52 0,#2c2e31 40%,#1c1d1f)}
+.mg .anel{position:absolute;left:50%;top:calc(50% - 2px*var(--k));width:calc(236px*var(--k));height:calc(236px*var(--k));transform:translate(-50%,-50%);border-radius:50%;overflow:hidden;background:radial-gradient(circle,#0000 0 35%,#000 37%,#0c0c0d 41%,#0000 60%),conic-gradient(from 100deg,#7d8187 0,#c9ccd0 22deg,#3a3c40 62deg,#55585d 100deg,#161719 150deg,#0b0b0c 215deg,#3f4246 262deg,#101112 285deg,#0b0b0c 330deg,#7d8187);box-shadow:0 0 0 2px #050505,inset 0 2px 2px #ffffff40}
+.mg .anel::before{content:"";position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle,#0000 0 49%,#0a0a0b 51%,#141516 66%,#08080a)}
+.mg .anel button{position:absolute;background:none;border-radius:0}.mg .anel button svg{color:#8f9399;fill:currentColor;width:20px;height:20px;position:relative}.mg .anel .dc{left:28%;right:28%;height:32%}.mg .anel .dl{top:28%;bottom:28%;width:32%}.mg .anel .dc svg,.mg .anel .dl svg{margin:0}.mg .anel .aci{top:0;padding-bottom:22px}.mg .anel .aba{bottom:0;padding-top:22px}.mg .anel .esq{left:0;padding-right:22px}.mg .anel .dir{right:0;padding-left:22px}
+.mg .anel button.ap:not(#gRoda),.mg .anel button:active:not(#gRoda){background:#ffffff1f;transform:none}
+.mg .anel #gRoda{left:34.5%;top:34.5%;width:31%;height:31%;border-radius:50%;touch-action:none;font-size:15px;font-weight:700;text-shadow:0 0 5px #000,0 0 5px #000,0 0 3px #000;background:radial-gradient(circle at 50% 42%,#0000 30%,#000000b0 92%),repeating-linear-gradient(#5a5d63 0 2px,#1a1b1d 4px 7px,#5a5d63 8px);box-shadow:0 0 0 3px #08080a}.mg .anel #gRoda:active{filter:brightness(1.35)}
+.mgC{display:grid;grid-template-columns:repeat(4,1fr);margin:calc(14px*var(--k)) 2px 18px}.mgC button{justify-self:center;width:54px;height:calc(28px*var(--k));border-radius:999px;box-shadow:0 2px 3px #000c,inset 0 2px 2px #ffffff45,inset 0 -3px 4px #0005}.mgC button:nth-child(2),.mgC button:nth-child(3){transform:translateY(7px)}.mgC button.ap{filter:brightness(.72)}
+.mgP{position:relative;display:grid;grid-template-columns:1fr 1fr;border-radius:50%/16px;border-bottom-left-radius:54px;border-bottom-right-radius:54px;border-top-left-radius:12px;border-top-right-radius:12px;overflow:hidden;background:#1d1e21;box-shadow:inset 0 0 0 1px #34363a,0 1px 0 #ffffff1a}.mg .mgP button{background:none;border-radius:0;height:calc(54px*var(--k));font-size:16px;font-weight:700;color:#f3f4f5;box-shadow:inset 0 1px 0 #ffffff12,inset 1px 0 0 #0009}.mg .mgP button.ap,.mg .mgP button:active{background:#ffffff1c;transform:none}.mgP svg{height:30px;max-width:92%}.mgP i{font:italic 700 20px Georgia,serif;letter-spacing:-.02em}.mgP .ax{display:grid;justify-items:center;gap:2px;font-size:18px;font-weight:500}.mgP .ax svg{width:44px;height:9px;stroke-width:1.8}
 .rem #oPw{background:#c93c3a;color:#fff}#rPw{color:var(--verm)}.cores4 svg{width:22px;height:22px;fill:#fff;stroke:none}
 .rem .lig{background:#e8732c;color:#17191c}.rem .lig:active{background:#e8732c;filter:brightness(.85)}
 .visor{background:#c6cfc3;color:#1c231d;border-radius:14px;padding:10px 14px;display:grid;gap:6px;font-variant-numeric:tabular-nums}
@@ -4637,6 +4655,16 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div class="l c2"><button data-r="vertical" class="r2" aria-label="Oscilar para cima e para baixo"><svg><use href="#i-vert"/></svg></button><button data-r="lados" class="r2" aria-label="Oscilar para os lados"><svg><use href="#i-lat"/></svg></button></div>
 <div class="l c2"><button data-r="ton" class="r2 peq" aria-label="Horário para ligar">TIMER ON</button><button data-r="toff" class="r2 peq" aria-label="Horário para desligar">TIMER OFF</button></div>
 <div class="l c3"><button data-r="silencio" class="r2 peq" aria-label="Silencioso">QUIET</button><button data-r="luz" class="r2 peq" aria-label="Luz do visor do ar">DIMMER</button><button data-r="economia" class="r2 peq" aria-label="Economia de energia">ECONOMY</button></div></div></section>
+<section id="v-magic" class="igual" hidden><div class="mg">
+<div class="mgT"><button id="gPw" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button><i class="br br1"></i></div>
+<div class="mgN"><button class="b" data-b="1">1</button><button class="b" data-b="2">2</button><button class="b" data-b="3">3</button><button class="b" data-b="4">4</button><button class="b" data-b="5">5</button><button class="b" data-b="6">6</button><button class="b" data-b="7">7</button><button class="b" data-b="8">8</button><button class="b" data-b="9">9</button><button class="b pal" data-b="GUIDE" data-seg="LIST" aria-label="Guia. Segure para ver a lista de canais">GUIDE</button><button class="b" data-b="0">0</button><button class="b" data-b="SCREEN_REMOTE" data-seg="SAP" aria-label="Mais opções na tela da TV. Segure para o idioma do áudio">•••</button><small aria-hidden="true">AD/SAP</small></div>
+<div class="mgV"><div class="col"><button data-b="VOLUMEUP" data-rep aria-label="Aumentar volume"><svg><use href="#i-mais"/></svg></button><span class="vol">Volume</span><button data-b="VOLUMEDOWN" data-rep aria-label="Diminuir volume"><svg><use href="#i-menos"/></svg></button></div>
+<div class="meio2"><button class="b mudoB" data-b="MUTE" aria-pressed="false" aria-label="Sem som"><svg><use href="#i-mudo"/></svg></button><button class="b" id="gMic" aria-label="Falar um pedido"><svg><use href="#i-mic"/></svg></button></div>
+<div class="col"><button data-b="CHANNELUP" data-rep aria-label="Próximo canal"><svg><use href="#i-u"/></svg></button><span>Canal</span><button data-b="CHANNELDOWN" data-rep aria-label="Canal anterior"><svg><use href="#i-d"/></svg></button></div></div>
+<div class="mgA"><button class="b a1" data-b="HOME" aria-label="Início"><svg><use href="#i-casa"/></svg></button><button class="b a2" data-b="BACK" aria-label="Voltar"><svg><use href="#i-volta"/></svg></button><div class="anel"><button data-b="UP" data-rep class="dc aci" aria-label="Para cima"><svg><use href="#i-su"/></svg></button><button data-b="DOWN" data-rep class="dc aba" aria-label="Para baixo"><svg><use href="#i-sd"/></svg></button><button data-b="LEFT" data-rep class="dl esq" aria-label="Para a esquerda"><svg><use href="#i-se"/></svg></button><button data-b="RIGHT" data-rep class="dl dir" aria-label="Para a direita"><svg><use href="#i-sr"/></svg></button><button id="gRoda" aria-label="OK. Deslize para rolar a tela da TV">OK</button></div><button class="b a3" data-b="INPUT_HUB" aria-label="Entradas"><svg><use href="#i-ent"/></svg></button><button class="b a4" data-b="MENU" aria-label="Configurações"><svg><use href="#i-eng"/></svg></button></div>
+<div class="mgC"><button data-b="RED" style="background:#d8434f" aria-label="Botão vermelho"></button><button data-b="GREEN" style="background:#35a862" aria-label="Botão verde"></button><button data-b="YELLOW" style="background:#e9c02b" aria-label="Botão amarelo"></button><button data-b="BLUE" style="background:#4a67ad" aria-label="Botão azul"></button></div>
+<div class="mgP"><button data-o="netflix" aria-label="Netflix" style="color:#e5202b"><svg style="width:84px"><use href="#l-netflix"/></svg></button><button data-o="prime video" aria-label="Prime Video"><svg style="width:104px"><use href="#l-prime"/></svg></button><button data-o="disney" aria-label="Disney+"><i>Disney+</i></button><button data-o="globoplay" aria-label="Globoplay"><svg style="width:100px"><use href="#l-globoplay"/></svg></button><button data-o="lg channels">LG Channels</button><button data-b="ALEXA" aria-label="Alexa"><span class="ax">alexa<svg viewBox="0 0 44 9"><path d="M3 2q19 9 37 1M35.500 1.500l5.500 1-2.500 4.500"/></svg></span></button></div>
+</div></section>
 <section id="v-original" class="igual" hidden>
 <div class="rem">
 <div class="ponta"><button id="oPw" aria-label="Ligar ou desligar"><svg><use href="#i-pw"/></svg></button><button id="oTv" aria-label="TV ao vivo">TV</button></div>
@@ -4826,7 +4854,9 @@ const PECAS=Object.fromEntries([...$$('[data-bloco]')].map(p=>[p.dataset.bloco,p
 let seg=null;
 const solta=()=>{if(seg){clearTimeout(seg.t);seg.b.classList.remove('ap');seg=null}};
 document.addEventListener('pointerdown',e=>{const b=e.target.closest('[data-b]');if(!b||e.button)return;solta();
-  const s=seg={b,t:0,espera:!!b.closest('#paineis,.rem')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
+  const s=seg={b,t:0,espera:!!b.closest('#paineis,.rem,.mg')};b.classList.add('ap');const nome=b.dataset.b;s.faz=()=>{s.espera=false;if(!s.foi){s.foi=true;vibra()}return manda('botao',{nome})};if(!s.espera)s.faz();
+  /* segurar faz a segunda funcao, a que vem escrita embaixo do botao */
+  if(b.dataset.seg)s.t=setTimeout(()=>{if(seg!==s)return;s.espera=false;vibra();manda('botao',{nome:b.dataset.seg})},600);
   if('rep' in b.dataset){const vai=async()=>{if(seg!==s)return;const ok=await s.faz();if(ok&&seg===s)s.t=setTimeout(vai,130)};s.t=setTimeout(vai,420)}});
 window.addEventListener('pointerup',()=>{if(seg&&seg.espera)seg.faz()});
 ['pointerup','pointercancel','blur'].forEach(n=>window.addEventListener(n,solta));
@@ -4880,18 +4910,27 @@ const saiAj=()=>{vibra();ir(antesAj)};$('voltaAj').onclick=saiAj;
 $('engrenagem').onclick=()=>{if(folha==='ajustes'){saiAj();return}vibra();antesAj=folha==='aparelhos'?folha:'';ir('ajustes')};
 $('energia').onclick=()=>{vibra();est.tipo==='ar'?ar('ligado',!est.ar.ligado):manda('energia')};
 /* modelos com os mesmos botoes do controle original de cada aparelho */
-const REMS=['original','roku','arlg','arhs'],este=()=>est&&est.aparelhos.find(x=>x.id===est.ativo);
-const original=()=>{const d=este();return!d||d.modelo!=='original'?'':est.tipo==='ar'?(d.marca?'arhs':'arlg'):d.marca==='roku'?'roku':'original'};
+const REMS=['original','magic','roku','arlg','arhs'],este=()=>est&&est.aparelhos.find(x=>x.id===est.ativo);
+const original=()=>{const d=este();return d&&d.modelo==='magic'?'magic':!d||d.modelo!=='original'?'':est.tipo==='ar'?(d.marca?'arhs':'arlg'):d.marca==='roku'?'roku':'original'};
 const remNaTela=()=>REMS.find(x=>!$('v-'+x).hidden);
 $('rPw').onclick=()=>$('energia').onclick();$('rTv').onclick=()=>{vibra();manda('app',{id:'tvinput.dtv'})};
 /* no Roku o canal vai inteiro: junta os numeros e muda quando voce para de digitar */
 let canal='',tCanal;
 $$('[data-n]').forEach(b=>b.onclick=()=>{const n=b.dataset.n;if(n==='.'?!canal||canal.includes('.'):canal.replace(/^.*\./,'').length>2)return;vibra();canal+=n;avisa('Canal '+canal);clearTimeout(tCanal);const id=est.ativo;
   tCanal=setTimeout(()=>{const c=canal.replace(/\.$/,'');canal='';if(est.ativo===id)manda('canal',{numero:c})},1800)});
-$('oPw').onclick=()=>$('energia').onclick();$('oTv').onclick=()=>{vibra();manda('app',{id:'com.webos.app.livetv'})};
+$('oPw').onclick=$('gPw').onclick=()=>$('energia').onclick();$('gMic').onclick=()=>$('mic').onclick();$('oTv').onclick=()=>{vibra();manda('app',{id:'com.webos.app.livetv'})};
 $$('[data-o]').forEach(b=>b.onclick=()=>{vibra();const a=apps().find(x=>x.nome.trim().toLowerCase().includes(b.dataset.o));a?manda('app',{id:a.id}):avisa('Esse aplicativo não está nesta TV.')});
+/* na TV LG sao tres desenhos: simples, controle de teclas e Smart Magic */
+const proximo=()=>{const d=este(),o=original();return o==='original'&&est.tipo==='tv'&&!d.marca?'magic':o?'':'original'};
 /* o desenho do botao mostra para qual modelo voce vai */
-$('modelo').onclick=async()=>{vibra();const m=original()?'':'original',id=est.ativo;if(await manda('modelo',{id,modelo:m})){avisa(!m?'Controle simples':est.tipo==='ar'?'Controle igual ao do ar':'Controle igual ao da TV');le()}};
+$('modelo').onclick=async()=>{vibra();const m=proximo(),id=est.ativo;if(await manda('modelo',{id,modelo:m})){avisa(!m?'Controle simples':m==='magic'?'Controle LG Smart Magic':est.tipo==='ar'?'Controle igual ao do ar':'Controle igual ao da TV');le()}};
+/* a roda do Smart Magic: toque e OK, deslizar rola a tela da TV */
+(()=>{const r=$('gRoda');let y=null,sobra=0,rolou=false,ocup=false;
+  r.onpointerdown=e=>{if(e.button)return;y=e.clientY;sobra=0;rolou=false;try{r.setPointerCapture(e.pointerId)}catch(x){}};
+  r.onpointermove=async e=>{if(y===null)return;sobra+=e.clientY-y;y=e.clientY;if(ocup)return;ocup=true;
+    while(Math.abs(sobra)>=12){const d=sobra;sobra=0;rolou=true;if(!await manda('rolar',{dy:-Math.sign(d)*Math.round(Math.abs(d)/12)}))break}ocup=false};
+  r.onpointerup=()=>{if(y===null)return;y=null;if(!rolou&&Math.abs(sobra)<12){vibra();manda('botao',{nome:'ENTER'})}};r.onpointercancel=()=>{y=null};
+  r.onclick=e=>{if(e.detail===0)manda('botao',{nome:'ENTER'})}})();
 /* ele e comprido: volta para a altura em que voce estava */
 function topo(){document.querySelector('main').scrollTop=alturas[remNaTela()]||0}
 let alturas={};try{alturas=JSON.parse(localStorage.getItem('alturas'))||{}}catch(e){}
@@ -5141,7 +5180,7 @@ function pinta(){if(!est||parado)return;
   const sem=!folha&&s==='desligada',tx=est.tv&&est.tv.energia===false?TX.semRoku:TX.desligada;$('semTV').hidden=!sem;if(sem){$('semT').textContent=tx[0];$('semP').textContent=est.tv.alerta?'':tx[1]}
   const org=original(),era=remNaTela();if(org&&v==='numeros')v=aba='controle';if(org&&(v==='controle'||v==='ar'))v=org;
   const tem=!!d&&d.modelo!=null&&(v==='controle'||v==='ar'||REMS.includes(v));$('modelo').hidden=!tem;
-  if(tem&&mudou('modelo',[org,est.tipo])){$('modelo').querySelector('use').setAttribute('href',org?'#i-roda':'#i-teclas');$('modelo').setAttribute('aria-label',org?'Trocar para o controle simples':'Trocar para o controle igual ao '+(est.tipo==='ar'?'do ar':'da TV'))}
+  if(tem&&mudou('modelo',[est.ativo,org,est.tipo])){$('modelo').querySelector('use').setAttribute('href',proximo()?'#i-teclas':'#i-roda');$('modelo').setAttribute('aria-label',!proximo()?'Trocar para o controle simples':proximo()==='magic'?'Trocar para o controle Smart Magic':'Trocar para o controle igual ao '+(est.tipo==='ar'?'do ar':'da TV'))}
   if(mudou('largura',[$('nome').textContent,$('troca').offsetWidth,document.body.className])){const c=$('troca').classList;c.remove('longo');c.toggle('longo',$('nome').scrollWidth>$('nome').clientWidth)}
   if($('troca').classList.contains('longo'))$('nome').textContent=$('nome').textContent.replace(/^Ar[- ]condicionado (?=\S)/i,'Ar ');
   /* o comodo so aparece se couber e se o nome ja nao disser */
