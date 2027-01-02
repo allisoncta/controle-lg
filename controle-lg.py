@@ -46,7 +46,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSAO = "1.29"
+VERSAO = "1.30"
 URL_ATUALIZACAO = os.environ.get(
     "CONTROLE_ATUALIZAR", "https://raw.githubusercontent.com/allisoncta/controle-lg/main/controle-lg.py")
 PORTA = int(os.environ.get("CONTROLE_PORTA", "8765"))
@@ -2726,8 +2726,16 @@ class LinhaTuya:
         except (ValueError, AttributeError, TypeError):
             return {}
 
+    def _atrasadas(self):
+        """Os avisos que chegaram desde a ultima vez. Na fila, um deles passaria pela resposta da proxima leitura."""
+        veio = {}
+        while self._sobra or select.select([self._s], [], [], 0)[0]:
+            veio.update(self._valores(self._receber(time.time() + 1)[2]))
+        return veio
+
     def ler(self):
         """Tudo o que o ar informa: {numero da funcao: valor}."""
+        antes = self._atrasadas()
         for _ in range(2):
             quem = {"gwId": self.ident, "devId": self.ident, "uid": self.ident, "t": str(int(time.time()))}
             if self._outro_jeito:       # alguns modulos 3.3 so respondem assim
@@ -2743,7 +2751,7 @@ class LinhaTuya:
                 veio, _, d = self._receber(fim)
                 tudo.update(self._valores(d))
                 if tudo and (veio == cmd or self._outro_jeito):
-                    return tudo
+                    return dict(antes, **tudo)
                 if veio == cmd and not self._outro_jeito:
                     break
             if self.versao != "3.3" or self._outro_jeito:
@@ -3410,6 +3418,8 @@ class Gerente:
         self.procurando = False
         self.achadas = []
         self._visto = 0
+        self._alternando = {}           # ar -> trava do botao do relogio
+        self._alternou = {}             # ar -> (quando, como ficou)
         if ip:
             self.adicionar(ip)
         elif not self.tvs:
@@ -3452,6 +3462,34 @@ class Gerente:
         if tipo != "tv" or ident not in self.tvs:
             raise Falha("Escolha uma TV primeiro.")
         return self.tvs[ident]
+
+    def alternar(self, ident):
+        """O botao do relogio: liga o ar desligado e desliga o ligado. Sem saber como ele esta, nao mexe."""
+        d = self._dados(ident) if ident.startswith("ar:") else None
+        if not d:
+            raise Falha("Esse aparelho não está mais na lista.")
+        trava = self._alternando.setdefault(ident, threading.Lock())
+        if not trava.acquire(blocking=False):
+            raise Falha("Ainda estou fazendo o pedido anterior.")
+        try:
+            i = d["id"]
+            conta = self.conta(i)
+            conta.atualizar(i, 5)
+            e = conta.estado(i)
+            if not e["pronto"] or e["erro"]:
+                raise Falha(e["erro"] or "Não consegui ler o ar. Tente de novo.")
+            quando, ficou = self._alternou.get(ident, (0, None))
+            # logo depois de um toque, a nuvem ainda pode contar como ele estava antes
+            ligado = ficou if 0 <= time.time() - quando < 15 else e["ligado"]
+            conta.comandar(i, "ligado", not ligado)
+            self._alternou[ident] = (time.time(), not ligado)
+            hora = time.strftime("%H:%M")
+            if ligado:
+                return "Desliguei às " + hora
+            alvo = conta.estado(i).get("alvo")
+            return "Liguei às " + hora + ("" if alvo is None else ", em " + ("%g" % alvo).replace(".", ",") + "°")
+        finally:
+            trava.release()
 
     def conta(self, ident):
         """A conta que cuida deste ar."""
@@ -4887,7 +4925,8 @@ nav button[aria-current=page]{color:var(--txt);font-weight:600}
 <div class="topo"><button class="red" id="voltaAj" aria-label="Voltar"><svg><use href="#i-e"/></svg></button><h1>Ajustes</h1></div>
 <h2>Aparência</h2><div class="bolas" id="cores"></div>
 <button id="cGrande" class="chave">Botões grandes</button><button id="cVibrar" class="chave">Vibrar ao tocar</button>
-<div id="relB" class="lista"><h2>Relógio</h2><button id="cRel" class="chave">Fazer pedidos pelo relógio</button><p class="dica" id="pRel" role="status"></p></div>
+<div id="relB" class="lista"><h2>Relógio</h2><button id="cRel" class="chave">Fazer pedidos pelo relógio</button><p class="dica" id="pRel" role="status"></p>
+<div id="relAr" class="lista" hidden><p class="dica">Botão de ligar e desligar no relógio, com um toque só:</p><div id="lRel" class="lista"></div></div></div>
 <h2>Atualização</h2><p class="dica" id="pVer"></p><button id="atualiza" class="pri">Atualizar o controle</button>
 <button id="arqB">Atualizar com um arquivo</button><input type="file" id="arq" hidden>
 <div id="netB" class="lista" hidden><h2>Internet de Casa</h2><button id="abreNet">Abrir a Internet de Casa</button><button id="verFora">Ver de fora de casa</button><p id="pFora" class="dica" role="alert" hidden></p>
@@ -5065,7 +5104,7 @@ $('fFora').onsubmit=e=>{e.preventDefault();const v=$('foraI').value.trim();if(!v
 $('abreNet').onclick=async()=>{$('abreNet').disabled=true;const ok=await manda('internet');$('abreNet').disabled=false;if(ok)location.href='http://127.0.0.1:'+est.internet+'/'};
 let tFe,fechei=false;const naoFecha=()=>{clearTimeout(tFe);tFe=0;$('fecha').textContent='Fechar tudo';$('fecha').classList.remove('certeza')};
 $('fecha').onclick=async()=>{if(!tFe){$('fecha').textContent='Toque de novo para fechar';$('fecha').classList.add('certeza');tFe=setTimeout(naoFecha,5000);return}
-  naoFecha();fechei=await manda('fechar_tudo');if(fechei){setTimeout(le,1200);if(relLigado())relPede('some').catch(()=>{})}};
+  naoFecha();fechei=await manda('fechar_tudo');if(fechei){setTimeout(le,1200);if(relQuer().length)relPede([]).catch(()=>{})}};
 $('arq').onchange=async()=>{const f=$('arq').files[0];$('arq').value='';if(f)await manda('atualizar_arquivo',{codigo:await f.text()})};
 
 const FAV=[/netflix/i,/globoplay/i,/youtube$/i,/prime video/i,/disney/i,/^(hbo )?max$/i,/spotify/i];
@@ -5143,17 +5182,27 @@ $('fV').onsubmit=e=>{e.preventDefault();const v=$('cv').value.trim();if(!v){avis
 
 /* relogio: um aviso com resposta. O relogio espelha o aviso, e a resposta chega ao /avisos.js mesmo com a pagina fechada */
 const temAviso='serviceWorker' in navigator&&!!window.Notification&&Notification.maxActions>0;$('relB').hidden=!temAviso;
-const relLigado=()=>{try{return temAviso&&Notification.permission==='granted'&&localStorage.getItem('relogio')==='1'}catch(e){return false}};
+const relPode=()=>{try{return temAviso&&Notification.permission==='granted'}catch(e){return false}};
+const relLigado=()=>relPode()&&localStorage.getItem('relogio')==='1';
+const relAres=()=>{try{return relPode()?JSON.parse(localStorage.getItem('relogioAr'))||[]:[]}catch(e){return[]}};
 const REL_SIM='O aviso fica no celular e no relógio. Nele, toque em Mensagem e fale: “liga o ar da sala”. Se você apagar o aviso, ele volta sozinho. Para tirar, desligue aqui.';
 const relDiz=t=>{$('pRel').textContent=t||(relLigado()?REL_SIM:'Deixa um aviso no relógio para você responder falando, como em uma mensagem.')};
-const relPede=async m=>{await navigator.serviceWorker.register('/avisos.js');(await navigator.serviceWorker.ready).active.postMessage(m)};
-function pintaRel(){if(mudou('rel',relLigado())){$('cRel').setAttribute('aria-pressed',relLigado());relDiz()}}
-$('cRel').onclick=async()=>{vibra();const liga=!relLigado();try{
+/* os avisos que devem existir; o /avisos.js poe os que faltam e tira os que sobram */
+const relQuer=()=>[...(relLigado()?[{tag:'relogio'}]:[]),...est.aparelhos.filter(d=>relAres().includes(d.id)).map(d=>({tag:d.id,nome:d.nome}))];
+let relPronto;const relPrepara=()=>relPronto=relPronto||(async()=>{const g=await navigator.serviceWorker.register('/avisos.js');await g.update();
+  const n=g.installing||g.waiting;if(n)await new Promise(r=>{const v=()=>{if(n.state==='activated'||n.state==='redundant')r()};n.onstatechange=v;v()});return navigator.serviceWorker.ready})().catch(e=>{relPronto=null;throw e});
+const relPede=async l=>(await relPrepara()).active.postMessage(l);
+function pintaRel(){const ares=est.aparelhos.filter(d=>d.id.startsWith('ar:'));
+  if(mudou('rel',[relLigado(),relAres(),ares.map(d=>[d.id,d.nome])])){$('cRel').setAttribute('aria-pressed',relLigado());relDiz();
+    $('relAr').hidden=!ares.length;$('lRel').replaceChildren(...ares.map(d=>{const b=document.createElement('button');b.className='chave';b.textContent=d.nome;b.setAttribute('aria-pressed',relAres().includes(d.id));
+      b.onclick=()=>relMuda(!relAres().includes(d.id),liga=>localStorage.setItem('relogioAr',JSON.stringify([...relAres().filter(x=>x!==d.id),...(liga?[d.id]:[])])));return b}))}}
+async function relMuda(liga,guarda){vibra();try{
     if(liga&&await Notification.requestPermission()!=='granted'){relDiz('As notificações estão bloqueadas. Libere nas permissões do site, no cadeado do navegador.');return}
-    await relPede(liga?'mostra':'some');localStorage.setItem('relogio',liga?'1':'');pintaRel();if(liga)relDiz('Pronto, é só esta vez. Bloqueie a tela do celular: o aviso chega ao relógio em 8 segundos.')}
-  catch(e){relDiz('Não consegui criar o aviso neste navegador. Abra o controle no Chrome.')}};
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&!parado&&relLigado())relPede('volta').catch(()=>{})});
-if(relLigado())navigator.serviceWorker.register('/avisos.js').catch(()=>{});
+    await relPrepara();guarda(liga);await relPede(relQuer());pintaRel();if(liga){relDiz('Pronto, é só esta vez. Bloqueie a tela do celular: o aviso chega ao relógio em 8 segundos.');$('relB').scrollIntoView({block:'nearest'})}}
+  catch(e){relDiz('Não consegui criar o aviso neste navegador. Abra o controle no Chrome.')}}
+$('cRel').onclick=()=>relMuda(!relLigado(),liga=>localStorage.setItem('relogio',liga?'1':''));
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&!parado&&est){const l=relQuer();if(l.length)relPede(l).catch(()=>{})}});
+if(relLigado()||relAres().length)relPrepara().catch(()=>{});
 
 /* ar-condicionado */
 const MODOS={COOL:'Frio',HEAT:'Quente',FAN:'Ventilar',AIR_DRY:'Secar',AUTO:'Automático',AIR_CLEAN:'Purificar',ENERGY_SAVING:'Econômico',AROMA:'Aroma'};
@@ -5300,57 +5349,77 @@ ICONE = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
          '<circle cx="64" cy="58" r="14" fill="#f3f1ec"/>'
          '<circle cx="64" cy="31" r="5" fill="#ff6157"/></svg>')
 
-# Fica no navegador e cuida do aviso do relogio. A resposta vira um pedido igual ao do microfone da tela inicial.
+# Fica no navegador e cuida dos avisos do relogio. A resposta falada vira um pedido igual ao do microfone da tela
+# inicial, e o aviso de cada ar tem um botao so, que liga e desliga.
 AVISOS = """
-const mostra=(body,silent)=>registration.showNotification('Controle de Casa',{body,silent:!!silent,renotify:!silent,tag:'relogio',
-  icon:'/aviso.png',badge:'/marca.png',lang:'pt-BR',actions:[{action:'falar',type:'text',title:'Falar',placeholder:'Diga um pedido'}]});
-const acha=()=>registration.getNotifications({tag:'relogio'});
 const CONVITE='Responda falando. Exemplo: liga o ar da sala.';
-let vez=0;
-async function pede(texto){
+const mostra=(d,body,silent)=>registration.showNotification(d.nome||'Controle de Casa',{body,data:d,tag:d.tag,silent:!!silent,renotify:!silent,
+  icon:d.nome?'/energia.png':'/aviso.png',badge:'/marca.png',lang:'pt-BR',actions:[d.nome?{action:'alternar',title:'Ligar ou desligar',icon:'/botao.png'}
+    :{action:'falar',type:'text',title:'Falar',placeholder:'Diga um pedido'}]});
+const acha=tag=>registration.getNotifications(tag&&{tag});
+const fazendo=new Set(),vez={};
+async function pede(d,caminho,corpo,espera){
   /* o pedido pode demorar, como ligar a TV: mostra que chegou */
-  const demora=setTimeout(()=>mostra('Fazendo: '+texto,true),1200),h=new Date();let diz;
-  try{const r=await fetch('/api/falar',{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},
-      body:JSON.stringify({texto,agora:h.getHours()*60+h.getMinutes(),central:true})});
+  const demora=setTimeout(()=>mostra(d,espera,true),1200);let diz;
+  try{const r=await fetch('/api/'+caminho,{method:'POST',headers:{'Content-Type':'application/json','X-Controle':'1'},body:JSON.stringify(corpo)});
     const j=await r.json();diz=r.ok?j.aviso||'Feito':j.erro||'Não deu. Tente de novo.'}
   catch(e){diz='O programa parou. No celular, abra o Termux e digite: controle'}
-  clearTimeout(demora);await mostra(diz)}
+  clearTimeout(demora);await mostra(d,diz)}
+function fala(d,t){const h=new Date();return pede(d,'falar',{texto:t,agora:h.getHours()*60+h.getMinutes(),central:true},'Fazendo: '+t)}
+/* dois toques seguidos valem por um: senao o segundo desfaria o primeiro */
+async function alterna(d){if(fazendo.has(d.tag))return;fazendo.add(d.tag);
+  try{await pede(d,'alternar',{id:d.tag},'Fazendo…')}finally{fazendo.delete(d.tag)}}
 async function abre(){const c=(await clients.matchAll({type:'window'}))[0];if(c)await c.focus();else await clients.openWindow('/')}
 self.oninstall=()=>self.skipWaiting();
 /* espera a tela ser bloqueada: com o celular em uso, o aviso pode nao ir para o relogio */
-async function volta(){const eu=++vez;await new Promise(r=>setTimeout(r,8000));if(eu===vez&&!(await acha()).length)await mostra(CONVITE)}
-self.onmessage=e=>{if(e.data==='some'){vez++;e.waitUntil(acha().then(l=>l.forEach(n=>n.close())))}else e.waitUntil(volta())};
+async function volta(d){const eu=vez[d.tag]=(vez[d.tag]||0)+1;await new Promise(r=>setTimeout(r,8000));
+  if(eu===vez[d.tag]&&!(await acha(d.tag)).length)await mostra(d,d.nome?'Toque para ligar ou desligar.':CONVITE)}
+/* chega a lista dos avisos que devem existir */
+async function acerta(l){for(const t in vez)vez[t]++;
+  for(const n of await acha())if(!l.some(d=>d.tag===n.tag&&(d.nome||'Controle de Casa')===n.title))n.close();
+  await Promise.all(l.map(volta))}
+self.onmessage=e=>{if(Array.isArray(e.data))e.waitUntil(acerta(e.data))};
 /* so acontece quando a pessoa apaga o aviso. Ele volta sozinho, para nao precisar do celular; quem tira e a chave dos ajustes */
-self.onnotificationclose=e=>e.waitUntil(volta());
-self.onnotificationclick=e=>{const t=(e.reply||'').trim().slice(0,300);
-  e.waitUntil(e.action!=='falar'?abre():t?pede(t):mostra('Não ouvi nada. '+CONVITE))};
+self.onnotificationclose=e=>e.waitUntil(volta(e.notification.data||{tag:'relogio'}));
+self.onnotificationclick=e=>{const d=e.notification.data||{tag:'relogio'},t=(e.reply||'').trim().slice(0,300);
+  e.waitUntil(e.action==='alternar'?alterna(d):e.action!=='falar'?abre():t?fala(d,t):mostra(d,'Não ouvi nada. '+CONVITE))};
 """
 
 
 @functools.lru_cache(None)
-def figura(marca):
-    """O icone do controle em PNG, porque avisos nao aceitam SVG. A marca e so o contorno, em branco."""
-    n = 96 if marca else 144
+def figura(qual):
+    """Os icones dos avisos em PNG, porque avisos nao aceitam SVG.
+
+    aviso: o controle. marca: so o contorno dele, em branco. energia: o botao vermelho. botao: o mesmo, sem fundo.
+    """
+    n = 96 if qual in ("marca", "botao") else 144
+    beira = lambda q: max(0, min(1, q * n / 128 + .5))
 
     def dentro(x, y, a, b, c, d, r):        # 0 a 1: quanto o ponto esta dentro do retangulo redondo
         dx, dy = max(a + r - x, x - c + r, 0), max(b + r - y, y - d + r, 0)
-        return max(0, min(1, (r - (dx * dx + dy * dy) ** .5) * n / 128 + .5))
-    formas = [((0, 0, 128, 128, 28), (23, 25, 28)), ((42, 16, 86, 112, 20), (56, 61, 68)),
-              ((50, 44, 78, 72, 14), (243, 241, 236)), ((59, 26, 69, 36, 5), (255, 97, 87))]
+        return beira(r - (dx * dx + dy * dy) ** .5)
+
+    def simbolo(x, y):                      # o circulo aberto em cima e o traco
+        anel = beira(6 - abs(((x - 64) ** 2 + (y - 68) ** 2) ** .5 - 34))
+        if y < 68:
+            anel = min(anel, beira(abs(x - 64) - 16))
+        return max(anel, dentro(x, y, 58, 24, 70, 66, 6))
+    formas = [((42, 16, 86, 112, 20), (56, 61, 68)), ((50, 44, 78, 72, 14), (243, 241, 236)), ((59, 26, 69, 36, 5), (255, 97, 87))]
     linhas = bytearray()
     for j in range(n):
         linhas.append(0)
         for i in range(n):
             x, y = (i + .5) * 128 / n, (j + .5) * 128 / n
-            if marca:                       # so a transparencia conta
+            if qual in ("marca", "botao"):  # sem fundo, e um pouco maior
                 x, y = 64 + (x - 64) * .8, 64 + (y - 64) * .8
-                linhas += bytes((255, 255, 255, int(255 * dentro(x, y, *formas[1][0]) * (1 - dentro(x, y, *formas[2][0])))))
+                cor, q = ((255, 97, 87), simbolo(x, y)) if qual == "botao" else \
+                    ((255, 255, 255), dentro(x, y, *formas[0][0]) * (1 - dentro(x, y, *formas[1][0])))
+                linhas += bytes(cor + (int(255 * q),))
                 continue
-            cor = (0, 0, 0)
-            for f, c in formas:
-                q = dentro(x, y, *f)
-                cor = c if f[0] == 0 else tuple(round(v + (w - v) * q) for v, w in zip(cor, c))
-            linhas += bytes(cor + (int(255 * dentro(x, y, *formas[0][0])),))
+            cor = (23, 25, 28)
+            for q, c in [(simbolo(x, y), (255, 97, 87))] if qual == "energia" else [(dentro(x, y, *f), c) for f, c in formas]:
+                cor = tuple(round(v + (w - v) * q) for v, w in zip(cor, c))
+            linhas += bytes(cor + (int(255 * dentro(x, y, 0, 0, 128, 128, 28)),))
 
     def parte(tipo, dados):
         return struct.pack(">I", len(dados)) + tipo + dados + struct.pack(">I", zlib.crc32(tipo + dados))
@@ -5424,8 +5493,8 @@ class Pedido(BaseHTTPRequestHandler):
             self._responder(200, ICONE, "image/svg+xml")
         elif rota == "/avisos.js":
             self._responder(200, AVISOS, "text/javascript; charset=utf-8")
-        elif rota in ("/aviso.png", "/marca.png"):
-            self._responder(200, figura(rota == "/marca.png"), "image/png")
+        elif rota in ("/aviso.png", "/marca.png", "/energia.png", "/botao.png"):
+            self._responder(200, figura(rota[1:-4]), "image/png")
         elif rota == "/manifesto.json":
             self._responder(200, WEBMANIFESTO, "application/manifest+json")
         elif rota == "/api/icone":
@@ -5521,6 +5590,8 @@ class Pedido(BaseHTTPRequestHandler):
                 g.selecionar(texto_de(d, "id"))
             elif c == "falar":
                 aviso = g.voz.fazer(texto_de(d, "texto"), d.get("agora"), d.get("central") is True)
+            elif c == "alternar":
+                aviso = g.alternar(texto_de(d, "id"))
             elif c == "horario":
                 acao = d.get("acao")
                 if acao not in ("ligar", "desligar"):

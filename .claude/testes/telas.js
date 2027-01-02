@@ -123,7 +123,8 @@ const CONTROLE = [
   ['voz', TV, folha('voz')],
   ['ajustes', TV, folha('ajustes')],
   ['ajustes-relogio', TV, folha('ajustes') + ";$('relB').hidden=false"],
-  ['ajustes-relogio-ligado', TV, folha('ajustes') + ";$('relB').hidden=false;$('cRel').setAttribute('aria-pressed',true);relDiz(REL_SIM)"],
+  ['ajustes-relogio-sem-ar', { ...TV, aparelhos: aparelhos.slice(0, 3) }, folha('ajustes') + ";$('relB').hidden=false"],
+  ['ajustes-relogio-ligado', TV, folha('ajustes') + ";$('relB').hidden=false;[$('cRel'),$('lRel').children[1]].forEach(b=>b.setAttribute('aria-pressed',true));relDiz(REL_SIM)"],
   ['ajustes-fora-endereco', TV, folha('ajustes') + ";$('verFora').click()"],
   ...PROGRAMA.fora.map((m, i) => ['ajustes-fora-erro' + (i + 1), { ...TV, fora: 'http://100.64.0.10:8770/' }, folha('ajustes') +
     `;$('pFora').textContent=${JSON.stringify(m)};$('pFora').hidden=$('trocaFora').hidden=false`]),

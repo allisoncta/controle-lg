@@ -377,6 +377,21 @@ ok("limpeza com ele desligado", "erro" not in fala("liga a limpeza do ar") and a
 ok("horario pela tela tambem explica", "Smart Life" in api("horario", acao="ligar", em=60).get("erro", ""))
 ar.valores["103"] = False
 
+print("Botao do relogio")
+ar.valores["1"] = False
+time.sleep(5.2)
+ok("desligado: liga e diz a hora e a temperatura", re.match(r"Liguei às \d\d:\d\d, em 21°$", api("alternar", id="ar:" + IDENT).get("aviso") or "") and ar.valores["1"] is True, ar.valores)
+ok("de novo: desliga", (api("alternar", id="ar:" + IDENT).get("aviso") or "").startswith("Desliguei") and ar.valores["1"] is False, ar.valores)
+g._alternou.clear()
+ar.valores["1"] = True                      # ligaram pelo controle dele
+time.sleep(5.2)
+ok("ligado por outro controle: desliga", (api("alternar", id="ar:" + IDENT).get("aviso") or "").startswith("Desliguei") and ar.valores["1"] is False, ar.valores)
+ok("aparelho que nao e ar ou nao existe: avisa", all("lista" in api("alternar", id=x).get("erro", "") for x in ("ar:nada", "tv:x")))
+g._alternou.clear()
+estado_certo, g.el.estado = g.el.estado, lambda i: dict(estado_certo(i), erro="O ar não respondeu.")
+ok("sem saber como ele esta, nao mexe", api("alternar", id="ar:" + IDENT).get("erro") == "O ar não respondeu." and ar.valores["1"] is False, ar.valores)
+del g.el.estado
+
 print("Rede quieta com a pagina fechada")
 aberta[0] = False
 ok("fecha a conversa com o ar", espera(lambda: ar.abertas == 0, 12), ar.abertas)

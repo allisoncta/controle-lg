@@ -42,7 +42,7 @@ Os dois códigos servem só para buscar a chave do ar e não ficam guardados. O 
 - Várias TVs, Roku e ares, separados por cômodo e por casa.
 - Tela inicial com microfone que vale para qualquer aparelho.
 - Pedidos por voz ou por escrito, como "liga o ar do quarto e coloca em 22 graus".
-- Pedidos pelo relógio: um aviso do celular aparece no relógio e você responde falando. Liga nos ajustes, sem instalar nada.
+- Pedidos pelo relógio: um aviso do celular aparece no relógio e você responde falando. Cada ar também pode ter um botão de ligar e desligar lá. Liga nos ajustes, sem instalar nada.
 - Horário para o ar ligar ou desligar. No LG fica gravado no próprio ar, quando o modelo aceita. No Hisense quem manda é o celular, com o Termux aberto.
 - Lâmpada com controle infravermelho de 24 botões, usando um celular antigo que tenha infravermelho.
 - Painéis que passam para o lado: volume e mídia, canal, apps.
